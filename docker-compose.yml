@@ -1,0 +1,115 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: caloricheck-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-caloricheck}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-caloricheck_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-caloricheck}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5435}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-caloricheck} -d ${POSTGRES_DB:-caloricheck}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  auth-service:
+    build:
+      context: ./services/auth-service
+      dockerfile: Dockerfile
+    container_name: caloricheck-auth
+    restart: unless-stopped
+    environment:
+      PORT: 8081
+      DATABASE_URL: ${DATABASE_URL:-postgres://caloricheck:caloricheck_secret@postgres:5432/caloricheck?sslmode=disable}
+      JWT_SECRET: ${JWT_SECRET:-caloricheck_local_dev_jwt_secret_key_2026_secure}
+      JWT_ACCESS_TTL_MIN: ${JWT_ACCESS_TTL_MIN:-60}
+      JWT_REFRESH_TTL_HOURS: ${JWT_REFRESH_TTL_HOURS:-720}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  diary-service:
+    build:
+      context: ./services/diary-service
+      dockerfile: Dockerfile
+    container_name: caloricheck-diary
+    restart: unless-stopped
+    environment:
+      PORT: 8082
+      DATABASE_URL: ${DATABASE_URL:-postgres://caloricheck:caloricheck_secret@postgres:5432/caloricheck?sslmode=disable}
+      APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-25-r2}
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  ai-orchestrator:
+    build:
+      context: .
+      dockerfile: services/ai-orchestrator/Dockerfile
+    container_name: caloricheck-ai
+    restart: unless-stopped
+    environment:
+      PORT: 8083
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://host.docker.internal:1234/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-lm-studio}
+      LLM_MODEL: ${LLM_MODEL:-qwen3.5}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
+      WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
+      OFF_USER_AGENT: ${OFF_USER_AGENT:-CaloriCheck/1.0 (local-selfhosted)}
+      USDA_API_KEY: ${USDA_API_KEY:-DEMO_KEY}
+      DIARY_SERVICE_URL: http://diary-service:8082
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - whisper-cache:/root/.cache/huggingface
+    depends_on:
+      - diary-service
+
+  api-gateway:
+    build:
+      context: ./services/api-gateway
+      dockerfile: Dockerfile
+    container_name: caloricheck-gateway
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${GATEWAY_PORT:-8088}:8080"
+    environment:
+      PORT: 8080
+      JWT_SECRET: ${JWT_SECRET:-caloricheck_local_dev_jwt_secret_key_2026_secure}
+      AUTH_SERVICE_URL: http://auth-service:8081
+      DIARY_SERVICE_URL: http://diary-service:8082
+      AI_SERVICE_URL: http://ai-orchestrator:8083
+      FRONTEND_URL: http://frontend:80
+    depends_on:
+      - auth-service
+      - diary-service
+      - ai-orchestrator
+      - frontend
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: caloricheck-frontend
+    restart: unless-stopped
+
+  tunnel:
+    image: cloudflare/cloudflared:latest
+    container_name: caloricheck-tunnel
+    restart: unless-stopped
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
+    command: tunnel --no-autoupdate run
+    depends_on:
+      - api-gateway
+
+volumes:
+  pgdata:
+  whisper-cache:
