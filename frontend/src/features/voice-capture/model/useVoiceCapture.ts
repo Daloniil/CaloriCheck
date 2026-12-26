@@ -32,13 +32,15 @@ export function useVoiceCapture() {
 
   useEffect(() => () => stopMeter(), []);
 
-  const startRecording = async () => {
+  const startRecording = async (silentFail = false): Promise<boolean> => {
     setError(null);
     setElapsedSec(0);
     if (!navigator.mediaDevices?.getUserMedia) {
-      setError('Микрофон недоступен. Открой приложение по HTTPS.');
-      setStatus('error');
-      return;
+      if (!silentFail) {
+        setError('Микрофон недоступен. Открой приложение по HTTPS.');
+        setStatus('error');
+      }
+      return false;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -85,10 +87,14 @@ export function useVoiceCapture() {
       timerRef.current = window.setInterval(() => {
         setElapsedSec((prev) => prev + 1);
       }, 1000);
+      return true;
     } catch {
       stopMeter();
-      setError('Нет доступа к микрофону. Разреши доступ в настройках браузера.');
-      setStatus('error');
+      if (!silentFail) {
+        setError('Нет доступа к микрофону. Разреши доступ в настройках браузера.');
+        setStatus('error');
+      }
+      return false;
     }
   };
 

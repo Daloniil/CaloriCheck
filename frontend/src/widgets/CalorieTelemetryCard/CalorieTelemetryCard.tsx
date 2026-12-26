@@ -1,4 +1,4 @@
-import { Flame, TrendingDown, TrendingUp } from 'lucide-react';
+import { Activity, Flame, Footprints, TrendingDown, TrendingUp } from 'lucide-react';
 import type { DaySummary } from '@/entities/diary/model/store';
 import type { UserProfile } from '@/entities/session/model/store';
 import { Card, CardContent } from '@/shared/ui/card';
@@ -12,8 +12,12 @@ interface CalorieTelemetryCardProps {
 
 export function CalorieTelemetryCard({ dateKey, summary, profile, isLoading }: CalorieTelemetryCardProps) {
   const tdee = profile?.tdee ?? 2400;
-  const totalBurn = tdee + summary.burned_kcal;
-  const hasEntries = summary.eaten_kcal > 0 || summary.burned_kcal > 0;
+  const activeKcal = summary.active_kcal ?? 0;
+  const steps = summary.steps ?? 0;
+  const effectiveBurn = Math.max(summary.burned_kcal, activeKcal);
+  const totalBurn = tdee + effectiveBurn;
+  const hasHealth = steps > 0 || activeKcal > 0;
+  const hasEntries = summary.eaten_kcal > 0 || effectiveBurn > 0;
   const actualDeficit = Math.round(totalBurn - summary.eaten_kcal);
   const progressPct = Math.min(100, Math.round((summary.eaten_kcal / Math.max(totalBurn, 1)) * 100));
   const isSurplus = actualDeficit < 0;
@@ -54,7 +58,9 @@ export function CalorieTelemetryCard({ dateKey, summary, profile, isLoading }: C
               <span className="font-semibold text-foreground">{Math.round(totalBurn)}</span>
             </div>
             <p className="mt-1 text-[11px] text-muted-foreground">
-              Норма {tdee} + трен. {Math.round(summary.burned_kcal)}
+              {activeKcal > summary.burned_kcal
+                ? `Норма ${tdee} + активн. ${Math.round(activeKcal)}`
+                : `Норма ${tdee} + трен. ${Math.round(summary.burned_kcal)}`}
             </p>
           </div>
         </div>
@@ -83,6 +89,27 @@ export function CalorieTelemetryCard({ dateKey, summary, profile, isLoading }: C
               Тренировки: <strong>{Math.round(summary.burned_kcal)}</strong> ккал
             </span>
           </div>
+
+          {hasHealth && (
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs tabular-nums">
+              {steps > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-info">
+                  <Footprints className="h-3.5 w-3.5" />
+                  <span>
+                    <strong className="text-foreground">{steps.toLocaleString('ru-RU')}</strong> шагов
+                  </span>
+                </span>
+              )}
+              {activeKcal > 0 && (
+                <span className="inline-flex items-center gap-1 text-primary">
+                  <Activity className="h-3.5 w-3.5" />
+                  <span>
+                    Apple Health: <strong>{Math.round(activeKcal)}</strong> ккал
+                  </span>
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <div className="space-y-2 pt-1 border-t border-border">

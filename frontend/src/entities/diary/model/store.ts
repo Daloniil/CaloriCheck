@@ -43,9 +43,18 @@ export interface WorkoutEntry {
   created_at: string;
 }
 
+export interface HealthMetrics {
+  steps: number;
+  active_kcal: number;
+  source?: string;
+  updated_at?: string;
+}
+
 export interface DaySummary {
   eaten_kcal: number;
   burned_kcal: number;
+  active_kcal?: number;
+  steps?: number;
   net_kcal: number;
   protein_g: number;
   fat_g: number;
@@ -56,6 +65,7 @@ export interface DayData {
   date: string;
   meals: MealEntry[];
   workouts: WorkoutEntry[];
+  health?: HealthMetrics | null;
   summary: DaySummary;
 }
 
@@ -63,6 +73,8 @@ export interface HistoryDay {
   date: string;
   eaten_kcal: number;
   burned_kcal: number;
+  active_kcal?: number;
+  steps?: number;
   protein_g: number;
   fat_g: number;
   carbs_g: number;

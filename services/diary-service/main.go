@@ -66,6 +66,8 @@ type WorkoutEntry struct {
 type DaySummary struct {
 	EatenKcal  float64 `json:"eaten_kcal"`
 	BurnedKcal float64 `json:"burned_kcal"`
+	ActiveKcal float64 `json:"active_kcal"`
+	Steps      int     `json:"steps"`
 	NetKcal    float64 `json:"net_kcal"`
 	ProteinG   float64 `json:"protein_g"`
 	FatG       float64 `json:"fat_g"`
@@ -76,6 +78,7 @@ type DayResponse struct {
 	Date     string         `json:"date"`
 	Meals    []MealEntry    `json:"meals"`
 	Workouts []WorkoutEntry `json:"workouts"`
+	Health   *HealthMetrics `json:"health,omitempty"`
 	Summary  DaySummary     `json:"summary"`
 }
 
@@ -83,6 +86,8 @@ type HistoryDay struct {
 	Date       string  `json:"date"`
 	EatenKcal  float64 `json:"eaten_kcal"`
 	BurnedKcal float64 `json:"burned_kcal"`
+	ActiveKcal float64 `json:"active_kcal"`
+	Steps      int     `json:"steps"`
 	ProteinG   float64 `json:"protein_g"`
 	FatG       float64 `json:"fat_g"`
 	CarbsG     float64 `json:"carbs_g"`
@@ -199,9 +204,30 @@ func (s *Server) handleGetDay(w http.ResponseWriter, r *http.Request) {
 		workouts = append(workouts, wk)
 	}
 
+	var health *HealthMetrics
+	var hSteps int
+	var hActive float64
+	var hSource string
+	var hUpdated time.Time
+	if err := s.db.QueryRow(ctx, `
+		SELECT steps, active_kcal, source, updated_at
+		FROM daily_health_metrics
+		WHERE user_id = $1::uuid AND entry_date = $2::date
+	`, userID, dateStr).Scan(&hSteps, &hActive, &hSource, &hUpdated); err == nil {
+		health = &HealthMetrics{
+			Steps:      hSteps,
+			ActiveKcal: round1(hActive),
+			Source:     hSource,
+			UpdatedAt:  &hUpdated,
+		}
+		summary.Steps = hSteps
+		summary.ActiveKcal = round1(hActive)
+	}
+
 	summary.EatenKcal = round1(summary.EatenKcal)
 	summary.BurnedKcal = round1(summary.BurnedKcal)
-	summary.NetKcal = round1(summary.EatenKcal - summary.BurnedKcal)
+	effectiveBurn := math.Max(summary.BurnedKcal, summary.ActiveKcal)
+	summary.NetKcal = round1(summary.EatenKcal - effectiveBurn)
 	summary.ProteinG = round1(summary.ProteinG)
 	summary.FatG = round1(summary.FatG)
 	summary.CarbsG = round1(summary.CarbsG)
@@ -210,6 +236,7 @@ func (s *Server) handleGetDay(w http.ResponseWriter, r *http.Request) {
 		Date:     dateStr,
 		Meals:    meals,
 		Workouts: workouts,
+		Health:   health,
 		Summary:  summary,
 	})
 }
@@ -272,15 +299,25 @@ func (s *Server) handleGetHistory(w http.ResponseWriter, r *http.Request) {
 			FROM workout_entries
 			WHERE user_id = $1::uuid AND entry_date BETWEEN $2::date AND $3::date
 			GROUP BY entry_date
+		),
+		health_agg AS (
+			SELECT entry_date,
+			       COALESCE(steps, 0) AS steps,
+			       COALESCE(active_kcal, 0) AS active_kcal
+			FROM daily_health_metrics
+			WHERE user_id = $1::uuid AND entry_date BETWEEN $2::date AND $3::date
 		)
-		SELECT COALESCE(m.entry_date, w.entry_date)::text AS d,
+		SELECT COALESCE(m.entry_date, w.entry_date, h.entry_date)::text AS d,
 		       COALESCE(m.eaten_kcal, 0),
-		       COALESCE(w.burned_kcal, 0),
+		       GREATEST(COALESCE(w.burned_kcal, 0), COALESCE(h.active_kcal, 0)),
+		       COALESCE(h.active_kcal, 0),
+		       COALESCE(h.steps, 0),
 		       COALESCE(m.protein_g, 0),
 		       COALESCE(m.fat_g, 0),
 		       COALESCE(m.carbs_g, 0)
 		FROM meal_agg m
 		FULL OUTER JOIN workout_agg w ON m.entry_date = w.entry_date
+		FULL OUTER JOIN health_agg h ON COALESCE(m.entry_date, w.entry_date) = h.entry_date
 		ORDER BY d DESC
 	`, userID, startDate, endDate)
 	if err != nil {
@@ -292,7 +329,7 @@ func (s *Server) handleGetHistory(w http.ResponseWriter, r *http.Request) {
 	res := make([]HistoryDay, 0)
 	for rows.Next() {
 		var h HistoryDay
-		if err := rows.Scan(&h.Date, &h.EatenKcal, &h.BurnedKcal, &h.ProteinG, &h.FatG, &h.CarbsG); err != nil {
+		if err := rows.Scan(&h.Date, &h.EatenKcal, &h.BurnedKcal, &h.ActiveKcal, &h.Steps, &h.ProteinG, &h.FatG, &h.CarbsG); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to scan history")
 			return
 		}
@@ -602,6 +639,9 @@ func main() {
 	defer pool.Close()
 
 	srv := &Server{db: pool}
+	if err := srv.ensureHealthSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize health schema: %v", err)
+	}
 	if err := srv.ensureVAPIDKeys(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize VAPID keys: %v", err)
 	}
@@ -625,6 +665,9 @@ func main() {
 	mux.HandleFunc("GET /api/diary/push/vapid-key", srv.handleGetVapidKey)
 	mux.HandleFunc("POST /api/diary/push/subscribe", srv.handlePushSubscribe)
 	mux.HandleFunc("POST /api/diary/push/notify", srv.handlePushNotify)
+	mux.HandleFunc("GET /api/diary/health-key", srv.handleGetHealthKey)
+	mux.HandleFunc("POST /api/diary/health-key/rotate", srv.handleRotateHealthKey)
+	mux.HandleFunc("POST /api/health/sync", srv.handleHealthSync)
 	mux.HandleFunc("GET /api/foods/search", srv.handleFoodSearch)
 	mux.HandleFunc("POST /api/foods/cache", srv.handleFoodCacheUpsert)
 

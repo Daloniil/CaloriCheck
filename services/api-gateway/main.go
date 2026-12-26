@@ -43,7 +43,7 @@ func withCORS(next http.Handler) http.Handler {
 		if origin != "" {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-API-Key")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		}
 		if r.Method == http.MethodOptions {
@@ -112,8 +112,9 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok", "service": "api-gateway"})
 	})
 
-	// Public auth routes
+	// Public auth & Apple Health webhook routes (health uses per-user X-API-Key)
 	mux.Handle("/api/auth/", authProxy)
+	mux.Handle("/api/health/", diaryProxy)
 
 	// Protected routes
 	mux.Handle("/api/profile", requireJWT(jwtSecret, authProxy))

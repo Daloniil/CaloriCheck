@@ -23,6 +23,15 @@ export default defineConfig({
         display: 'standalone',
         orientation: 'portrait-primary',
         start_url: '/',
+        shortcuts: [
+          {
+            name: 'Голосовая запись',
+            short_name: 'Голос',
+            description: 'Мгновенно продиктовать приём пищи или тренировку',
+            url: '/?voice=1',
+            icons: [{ src: '/icon-192.png', sizes: '192x192', type: 'image/png' }],
+          },
+        ],
         icons: [
           {
             src: '/icon-192.png',

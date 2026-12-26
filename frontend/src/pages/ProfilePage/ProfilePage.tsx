@@ -1,6 +1,21 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bell, Check, Flame, HeartPulse, LogOut, RotateCcw, Send, UserRound } from 'lucide-react';
+import {
+  Activity,
+  Bell,
+  Check,
+  ChevronDown,
+  Copy,
+  Flame,
+  HeartPulse,
+  LogOut,
+  Mic,
+  RefreshCw,
+  RotateCcw,
+  Send,
+  UserRound,
+} from 'lucide-react';
 import { useSessionStore, type UserProfile } from '@/entities/session/model/store';
+import { apiRequest } from '@/shared/api/client';
 import {
   getNotificationPermission,
   sendPwaNotification,
@@ -36,6 +51,60 @@ export function ProfilePage() {
   const [pushPerm, setPushPerm] = useState(() => getNotificationPermission());
   const [pushBusy, setPushBusy] = useState(false);
   const [pushFeedback, setPushFeedback] = useState<string | null>(null);
+  const [healthKey, setHealthKey] = useState<string | null>(null);
+  const [webhookUrl, setWebhookUrl] = useState('https://calorivoice.uk/api/health/sync');
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [keyBusy, setKeyBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [guideOpen, setGuideOpen] = useState(false);
+
+  const quickVoiceUrl = `${window.location.origin}/?voice=1`;
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const res = await apiRequest<{
+          api_key: string;
+          webhook_url: string;
+          last_synced_at?: string | null;
+        }>('/api/diary/health-key');
+        if (!active) return;
+        setHealthKey(res.api_key);
+        if (res.webhook_url) setWebhookUrl(res.webhook_url);
+        setLastSyncedAt(res.last_synced_at ?? null);
+      } catch {
+        // Non-blocking if endpoint unavailable
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleCopy = async (id: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((curr) => (curr === id ? null : curr)), 1800);
+    } catch {
+      // Fallback ignored
+    }
+  };
+
+  const handleRotateKey = async () => {
+    setKeyBusy(true);
+    try {
+      const res = await apiRequest<{ api_key: string; webhook_url: string }>(
+        '/api/diary/health-key/rotate',
+        { method: 'POST' },
+      );
+      setHealthKey(res.api_key);
+      if (res.webhook_url) setWebhookUrl(res.webhook_url);
+    } finally {
+      setKeyBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!profile) return;
@@ -379,6 +448,123 @@ export function ProfilePage() {
             {pushFeedback}
           </p>
         )}
+      </Card>
+
+      {/* iOS Shortcuts: Instant Voice Launch & Apple Health Sync */}
+      <Card className="p-4 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-foreground">
+              <Activity className="h-4 w-4 text-primary" />
+              iOS Команды и Apple Health
+            </h2>
+            <p className="text-xs text-muted-foreground leading-relaxed">
+              Мгновенный запуск диктовки с экрана блокировки и автосинхронизация шагов и активных калорий.
+            </p>
+          </div>
+          {lastSyncedAt && <Badge variant="default">Синхронизировано</Badge>}
+        </div>
+
+        {/* 1. Quick Voice Launch URL */}
+        <div className="space-y-1.5 rounded-md border border-border/70 bg-background/60 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-foreground">
+              <Mic className="h-3.5 w-3.5 text-primary" />
+              Быстрая запись (Action Button / виджет)
+            </span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => void handleCopy('voice', quickVoiceUrl)}
+            >
+              {copiedId === 'voice' ? <Check className="h-3.5 w-3.5 text-primary" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedId === 'voice' ? 'Скопировано' : 'Копировать'}
+            </Button>
+          </div>
+          <p className="font-mono text-[11px] text-muted-foreground break-all">{quickVoiceUrl}</p>
+          <p className="text-[11px] text-muted-foreground">
+            В приложении «Команды» добавь действие «Открыть URL» с этой ссылкой и вынеси на экран блокировки или Action Button.
+          </p>
+        </div>
+
+        {/* 2. Apple Health Webhook + API Key */}
+        <div className="space-y-2.5 rounded-md border border-border/70 bg-background/60 p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-foreground">Вебхук Apple Health (POST JSON)</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => void handleCopy('webhook', webhookUrl)}
+            >
+              {copiedId === 'webhook' ? <Check className="h-3.5 w-3.5 text-primary" /> : <Copy className="h-3.5 w-3.5" />}
+              {copiedId === 'webhook' ? 'Скопировано' : 'URL'}
+            </Button>
+          </div>
+          <p className="font-mono text-[11px] text-muted-foreground break-all">{webhookUrl}</p>
+
+          <div className="pt-1 border-t border-border/60 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-foreground">Заголовок X-API-Key</span>
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={!healthKey}
+                  onClick={() => healthKey && void handleCopy('apikey', healthKey)}
+                >
+                  {copiedId === 'apikey' ? <Check className="h-3.5 w-3.5 text-primary" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedId === 'apikey' ? 'Скопировано' : 'Ключ'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 w-7 p-0 text-muted-foreground"
+                  aria-label="Сгенерировать новый ключ"
+                  disabled={keyBusy}
+                  onClick={() => void handleRotateKey()}
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${keyBusy ? 'animate-spin' : ''}`} />
+                </Button>
+              </div>
+            </div>
+            <p className="font-mono text-[11px] text-muted-foreground break-all">
+              {healthKey ?? 'Загрузка ключа...'}
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setGuideOpen((v) => !v)}
+            className="w-full flex items-center justify-between pt-1.5 border-t border-border/60 text-xs font-medium text-primary hover:text-primary/80"
+          >
+            <span>Как настроить автоматизацию в iOS «Команды»</span>
+            <ChevronDown className={`h-4 w-4 transition-transform ${guideOpen ? 'rotate-180' : ''}`} />
+          </button>
+
+          {guideOpen && (
+            <ol className="list-decimal list-inside space-y-1.5 text-[11px] text-muted-foreground leading-relaxed pt-1">
+              <li>
+                Открой <strong className="text-foreground">Команды → Автоматизация → Новая</strong> (например, каждый день в 21:00 или при подключении зарядки, «Немедленный запуск»).
+              </li>
+              <li>
+                Добавь <strong className="text-foreground">Найти образцы здоровья</strong>: тип <strong className="text-foreground">Шаги</strong>, дата начала — «сегодня».
+              </li>
+              <li>
+                Добавь второе <strong className="text-foreground">Найти образцы здоровья</strong>: тип <strong className="text-foreground">Активная энергия</strong> (ккал), дата начала — «сегодня».
+              </li>
+              <li>
+                Добавь <strong className="text-foreground">Получить содержимое URL</strong> → вставь URL выше, метод <strong className="text-foreground">POST</strong>, заголовок <code className="text-foreground">X-API-Key</code> = твой ключ, тело <strong className="text-foreground">JSON</strong> с полями <code className="text-foreground">steps</code> и <code className="text-foreground">active_kcal</code> (сервер сам просуммирует все образцы).
+              </li>
+            </ol>
+          )}
+        </div>
       </Card>
     </div>
   );
