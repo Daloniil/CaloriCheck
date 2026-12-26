@@ -642,6 +642,9 @@ func main() {
 	if err := srv.ensureHealthSchema(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize health schema: %v", err)
 	}
+	if err := srv.ensureObservabilitySchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize observability schema: %v", err)
+	}
 	if err := srv.ensureVAPIDKeys(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize VAPID keys: %v", err)
 	}
@@ -649,6 +652,7 @@ func main() {
 		go srv.notifyAllUsersOfRelease(context.Background(), rel)
 	}
 	srv.startEveningReminderLoop()
+	srv.startObservabilityRetentionLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -671,8 +675,27 @@ func main() {
 	mux.HandleFunc("GET /api/foods/search", srv.handleFoodSearch)
 	mux.HandleFunc("POST /api/foods/cache", srv.handleFoodCacheUpsert)
 
+	// Admin Observability API (protected by JWT in api-gateway)
+	mux.HandleFunc("GET /api/admin/overview", srv.handleAdminOverview)
+	mux.HandleFunc("GET /api/admin/traces", srv.handleAdminListTraces)
+	mux.HandleFunc("GET /api/admin/traces/{id}", srv.handleAdminGetTrace)
+	mux.HandleFunc("GET /api/admin/logs", srv.handleAdminListLogs)
+
+	// Internal Observability Ingest (Docker network only, not exposed via api-gateway)
+	mux.HandleFunc("POST /internal/logs", srv.handleInternalIngestLog)
+	mux.HandleFunc("POST /internal/traces", srv.handleInternalCreateTrace)
+	mux.HandleFunc("POST /internal/traces/{id}/steps", srv.handleInternalAddTraceStep)
+	mux.HandleFunc("PATCH /internal/traces/{id}", srv.handleInternalFinishTrace)
+
+	httpSrv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	log.Printf("diary-service listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

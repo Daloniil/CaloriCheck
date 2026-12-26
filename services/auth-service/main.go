@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,33 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 )
+
+func emitAuthLog(level, message, method, path string, status int, userID string) {
+	diaryURL := os.Getenv("DIARY_SERVICE_URL")
+	if diaryURL == "" {
+		diaryURL = "http://diary-service:8082"
+	}
+	payload := map[string]any{
+		"service":     "auth-service",
+		"level":       level,
+		"message":     message,
+		"method":      method,
+		"path":        path,
+		"status_code": status,
+		"user_id":     userID,
+	}
+	go func() {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return
+		}
+		client := &http.Client{Timeout: 2 * time.Second}
+		resp, err := client.Post(strings.TrimRight(diaryURL, "/")+"/internal/logs", "application/json", bytes.NewReader(b))
+		if err == nil {
+			resp.Body.Close()
+		}
+	}()
+}
 
 type Server struct {
 	db        *pgxpool.Pool
@@ -224,6 +252,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	emitAuthLog("info", "user registered: "+u.Username, "POST", "/api/auth/register", http.StatusCreated, u.ID)
 	writeJSON(w, http.StatusCreated, authResponse{
 		AccessToken: token,
 		User:        u,
@@ -254,6 +283,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)); err != nil {
+		emitAuthLog("warn", "failed login attempt for "+req.Username, "POST", "/api/auth/login", http.StatusUnauthorized, u.ID)
 		writeError(w, http.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -270,6 +300,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	emitAuthLog("info", "user logged in: "+u.Username, "POST", "/api/auth/login", http.StatusOK, u.ID)
 	writeJSON(w, http.StatusOK, authResponse{
 		AccessToken: token,
 		User:        u,
@@ -400,8 +431,15 @@ func main() {
 	mux.HandleFunc("GET /api/profile", srv.handleGetProfile)
 	mux.HandleFunc("PUT /api/profile", srv.handleUpdateProfile)
 
+	httpSrv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	log.Printf("auth-service listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, mux); err != nil {
+	if err := httpSrv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

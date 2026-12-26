@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -12,6 +13,54 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (sr *statusRecorder) WriteHeader(code int) {
+	sr.status = code
+	sr.ResponseWriter.WriteHeader(code)
+}
+
+type logPayload struct {
+	Service    string `json:"service"`
+	Level      string `json:"level"`
+	Message    string `json:"message"`
+	Method     string `json:"method"`
+	Path       string `json:"path"`
+	StatusCode int    `json:"status_code"`
+	DurationMs int    `json:"duration_ms"`
+	UserID     string `json:"user_id,omitempty"`
+}
+
+var logQueue = make(chan logPayload, 256)
+
+func startLogShipper(diaryBaseURL string) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	endpoint := strings.TrimRight(diaryBaseURL, "/") + "/internal/logs"
+	go func() {
+		for entry := range logQueue {
+			b, err := json.Marshal(entry)
+			if err != nil {
+				continue
+			}
+			resp, err := client.Post(endpoint, "application/json", bytes.NewReader(b))
+			if err == nil {
+				resp.Body.Close()
+			}
+		}
+	}()
+}
+
+func emitLogAsync(entry logPayload) {
+	select {
+	case logQueue <- entry:
+	default:
+		// Drop if queue full so gateway never blocks
+	}
+}
 
 func mustProxy(rawURL string) *httputil.ReverseProxy {
 	target, err := url.Parse(rawURL)
@@ -29,8 +78,30 @@ func withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			start := time.Now()
-			next.ServeHTTP(w, r)
-			log.Printf("%s %s (%s)", r.Method, r.URL.Path, time.Since(start).Round(time.Millisecond))
+			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			next.ServeHTTP(rec, r)
+			dur := int(time.Since(start).Milliseconds())
+			log.Printf("%s %s -> %d (%dms)", r.Method, r.URL.Path, rec.status, dur)
+
+			// Avoid noisy self-logging when admin dashboard polls /api/admin/logs
+			if r.URL.Path != "/api/admin/logs" && r.URL.Path != "/api/admin/overview" {
+				level := "info"
+				if rec.status >= 500 {
+					level = "error"
+				} else if rec.status >= 400 {
+					level = "warn"
+				}
+				emitLogAsync(logPayload{
+					Service:    "api-gateway",
+					Level:      level,
+					Message:    r.Method + " " + r.URL.Path,
+					Method:     r.Method,
+					Path:       r.URL.Path,
+					StatusCode: rec.status,
+					DurationMs: dur,
+					UserID:     r.Header.Get("X-User-ID"),
+				})
+			}
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -56,6 +127,10 @@ func withCORS(next http.Handler) http.Handler {
 
 func requireJWT(secret []byte, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Always strip client-supplied identity headers
+		r.Header.Del("X-User-ID")
+		r.Header.Del("X-Username")
+
 		authHeader := r.Header.Get("Authorization")
 		if !strings.HasPrefix(authHeader, "Bearer ") {
 			w.Header().Set("Content-Type", "application/json")
@@ -100,11 +175,15 @@ func envOr(key, fallback string) string {
 func main() {
 	port := envOr("PORT", "8080")
 	jwtSecret := []byte(envOr("JWT_SECRET", "dev-secret-change-me"))
+	diaryURL := envOr("DIARY_SERVICE_URL", "http://diary-service:8082")
+
+	startLogShipper(diaryURL)
 
 	authProxy := mustProxy(envOr("AUTH_SERVICE_URL", "http://auth-service:8081"))
-	diaryProxy := mustProxy(envOr("DIARY_SERVICE_URL", "http://diary-service:8082"))
+	diaryProxy := mustProxy(diaryURL)
 	aiProxy := mustProxy(envOr("AI_SERVICE_URL", "http://ai-orchestrator:8083"))
 	frontendProxy := mustProxy(envOr("FRONTEND_URL", "http://frontend:80"))
+	adminProxy := mustProxy(envOr("ADMIN_FRONTEND_URL", "http://admin-frontend:80"))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -116,18 +195,32 @@ func main() {
 	mux.Handle("/api/auth/", authProxy)
 	mux.Handle("/api/health/", diaryProxy)
 
-	// Protected routes
+	// Protected API routes
 	mux.Handle("/api/profile", requireJWT(jwtSecret, authProxy))
 	mux.Handle("/api/profile/", requireJWT(jwtSecret, authProxy))
 	mux.Handle("/api/diary/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/foods/", requireJWT(jwtSecret, diaryProxy))
+	mux.Handle("/api/admin/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/ai/", requireJWT(jwtSecret, aiProxy))
 
-	// Frontend PWA (single-origin hosting for mobile HTTPS / Tailscale)
+	// Separate Admin Observability React SPA at /admin/
+	mux.HandleFunc("GET /admin", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
+	})
+	mux.Handle("/admin/", http.StripPrefix("/admin", adminProxy))
+
+	// User PWA (single-origin hosting)
 	mux.Handle("/", frontendProxy)
 
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           withCORS(withLogging(mux)),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
 	log.Printf("api-gateway listening on :%s", port)
-	if err := http.ListenAndServe(":"+port, withCORS(withLogging(mux))); err != nil {
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,18 +1,22 @@
 import json
+import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, TypedDict
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
 
+from app.telemetry import TraceRecorder
+
+logger = logging.getLogger("caloricheck.agent")
 MCP_ROOT = Path(__file__).resolve().parents[1] / "mcp-servers"
 
 SYSTEM_PROMPT = """Ты — умный ИИ-нутрициолог и фитнес-ассистент приложения CaloriCheck.
@@ -124,11 +128,21 @@ def _extract_json(text: str) -> dict:
     return json.loads(cleaned)
 
 
+def _content_to_str(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in content
+        )
+    return str(content or "")
+
+
 async def run_nutrition_agent(
     text: str,
     timezone: str = "Europe/Kyiv",
     weight_kg: float = 75.0,
     user_id: str = "",
+    trace: TraceRecorder | None = None,
 ) -> dict:
     llm_base_url = os.getenv("LLM_BASE_URL", "http://host.docker.internal:1234/v1")
     llm_api_key = os.getenv("LLM_API_KEY", "lm-studio")
@@ -164,6 +178,7 @@ async def run_nutrition_agent(
 
     async with MultiServerMCPClient(mcp_config) as client:
         tools = client.get_tools()
+        tools_by_name = {t.name: t for t in tools}
 
         llm = ChatOpenAI(
             base_url=llm_base_url,
@@ -173,9 +188,93 @@ async def run_nutrition_agent(
             timeout=180,
         ).bind_tools(tools)
 
+        llm_turn = 0
+
         async def agent_node(state: AgentState):
+            nonlocal llm_turn
+            llm_turn += 1
+            t0 = time.monotonic()
             resp = await llm.ainvoke(state["messages"])
+            dur_ms = int((time.monotonic() - t0) * 1000)
+
+            if trace:
+                tool_calls = getattr(resp, "tool_calls", None) or []
+                content_str = _content_to_str(resp.content)
+                await trace.add_step(
+                    "llm_call",
+                    f"LLM шаг #{llm_turn} ({llm_model})",
+                    duration_ms=dur_ms,
+                    input_payload={
+                        "message_count": len(state["messages"]),
+                        "model": llm_model,
+                    },
+                    output_payload={
+                        "tool_calls": [
+                            {"name": tc.get("name"), "args": tc.get("args")}
+                            for tc in tool_calls
+                        ],
+                        "content_preview": content_str[:1500] if content_str else "",
+                    },
+                )
             return {"messages": [resp]}
+
+        async def instrumented_tools_node(state: AgentState):
+            last = state["messages"][-1]
+            tool_calls = getattr(last, "tool_calls", None) or []
+            out_messages: list[BaseMessage] = []
+
+            for tc in tool_calls:
+                name = tc.get("name", "unknown")
+                args = tc.get("args", {})
+                tc_id = tc.get("id", "")
+                tool = tools_by_name.get(name)
+                t0 = time.monotonic()
+                if not tool:
+                    err_msg = f"Unknown tool: {name}"
+                    out_messages.append(ToolMessage(content=err_msg, tool_call_id=tc_id, name=name))
+                    if trace:
+                        await trace.add_step(
+                            "tool_call",
+                            f"MCP: {name}",
+                            status="error",
+                            duration_ms=0,
+                            input_payload=args,
+                            error_text=err_msg,
+                        )
+                    continue
+
+                try:
+                    raw_out = await tool.ainvoke(args)
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    out_str = _content_to_str(raw_out)
+                    out_messages.append(ToolMessage(content=out_str, tool_call_id=tc_id, name=name))
+                    if trace:
+                        try:
+                            parsed_out = json.loads(out_str)
+                        except Exception:
+                            parsed_out = {"result": out_str[:3000]}
+                        await trace.add_step(
+                            "tool_call",
+                            f"MCP: {name}",
+                            status="ok",
+                            duration_ms=dur_ms,
+                            input_payload=args,
+                            output_payload=parsed_out,
+                        )
+                except Exception as exc:
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    err_str = f"Tool error: {exc}"
+                    out_messages.append(ToolMessage(content=err_str, tool_call_id=tc_id, name=name))
+                    if trace:
+                        await trace.add_step(
+                            "tool_call",
+                            f"MCP: {name}",
+                            status="error",
+                            duration_ms=dur_ms,
+                            input_payload=args,
+                            error_text=err_str,
+                        )
+            return {"messages": out_messages}
 
         def should_continue(state: AgentState):
             last = state["messages"][-1]
@@ -185,7 +284,7 @@ async def run_nutrition_agent(
 
         graph = StateGraph(AgentState)
         graph.add_node("agent", agent_node)
-        graph.add_node("tools", ToolNode(tools))
+        graph.add_node("tools", instrumented_tools_node)
         graph.set_entry_point("agent")
         graph.add_conditional_edges("agent", should_continue, {"tools": "tools", END: END})
         graph.add_edge("tools", "agent")
@@ -207,20 +306,27 @@ async def run_nutrition_agent(
             config={"recursion_limit": 35},
         )
 
-        final_content = result["messages"][-1].content
-        if isinstance(final_content, list):
-            final_content = "\n".join(
-                part.get("text", "") if isinstance(part, dict) else str(part)
-                for part in final_content
-            )
+        final_content = _content_to_str(result["messages"][-1].content)
 
         try:
-            parsed = _extract_json(str(final_content))
+            parsed = _extract_json(final_content)
+            if trace:
+                await trace.add_step(
+                    "llm_parse",
+                    "Структурированный ответ LLM",
+                    status="ok",
+                    output_payload=parsed,
+                )
         except Exception as exc:
-            import logging
-            logging.getLogger("caloricheck.agent").warning(
-                "JSON extraction failed (%s). Raw output: %s", exc, str(final_content)[:500]
-            )
+            logger.warning("JSON extraction failed (%s). Raw output: %s", exc, final_content[:500])
+            if trace:
+                await trace.add_step(
+                    "llm_parse",
+                    "Ошибка разбора JSON ответа",
+                    status="error",
+                    output_payload={"raw_output": final_content[:2000]},
+                    error_text=str(exc),
+                )
             parsed = {
                 "entry_date": datetime.now().strftime("%Y-%m-%d"),
                 "date_label": "Сегодня",
@@ -231,7 +337,7 @@ async def run_nutrition_agent(
                 "workout_updates": [],
                 "workout_deletes": [],
                 "assistant_note": "Не удалось структурировать ответ модели. Попробуй переформулировать.",
-                "raw_model_output": str(final_content),
+                "raw_model_output": final_content,
             }
 
         parsed.setdefault("meals", [])

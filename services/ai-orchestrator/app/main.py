@@ -10,10 +10,12 @@ from pydantic import BaseModel
 
 from app.agent import run_nutrition_agent
 from app.stt import transcribe_audio_bytes
+from app.telemetry import TraceRecorder, emit_log
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("caloricheck.ai")
 DIARY_SERVICE_URL = os.getenv("DIARY_SERVICE_URL", "http://diary-service:8082")
+LLM_MODEL = os.getenv("LLM_MODEL", "qwen3.5-35b-a3b")
 
 app = FastAPI(title="CaloriCheck AI Orchestrator")
 
@@ -55,7 +57,11 @@ def _build_summary(parsed: dict) -> str:
     return " · ".join(parts)
 
 
-async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
+async def _apply_to_diary_and_notify(
+    parsed: dict,
+    user_id: str,
+    trace: TraceRecorder | None = None,
+) -> dict:
     if not user_id:
         logger.warning("No X-User-ID provided; skipping diary persistence")
         parsed["applied"] = False
@@ -63,8 +69,10 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
 
     headers = {"X-User-ID": user_id}
     applied_count = 0
+    actions_log: list[dict] = []
     entry_date = parsed.get("entry_date", "")
     transcript = parsed.get("transcript", "")
+    t_apply = time.monotonic()
 
     async with httpx.AsyncClient(timeout=10.0) as client:
         for meal in parsed.get("meals", []):
@@ -82,9 +90,10 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
                     "raw_transcript": transcript,
                 },
             )
-            if r.status_code in (200, 201):
+            ok = r.status_code in (200, 201)
+            actions_log.append({"action": "create_meal", "title": meal.get("title"), "status": r.status_code})
+            if ok:
                 applied_count += 1
-                logger.info("Saved meal for user=%s date=%s title=%s", user_id, entry_date, meal.get("title"))
             else:
                 logger.error("Failed to create meal: %s %s", r.status_code, r.text)
 
@@ -102,9 +111,10 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
                     "raw_transcript": transcript,
                 },
             )
-            if r.status_code in (200, 201):
+            ok = r.status_code in (200, 201)
+            actions_log.append({"action": "create_workout", "title": wk.get("title"), "status": r.status_code})
+            if ok:
                 applied_count += 1
-                logger.info("Saved workout for user=%s date=%s title=%s", user_id, entry_date, wk.get("title"))
             else:
                 logger.error("Failed to create workout: %s %s", r.status_code, r.text)
 
@@ -121,6 +131,7 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
                     "items": upd.get("items") or [],
                 },
             )
+            actions_log.append({"action": "update_meal", "id": mid, "status": r.status_code})
             if r.status_code == 200:
                 applied_count += 1
 
@@ -128,6 +139,7 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
             mid = d.get("id")
             if mid:
                 r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}", headers=headers)
+                actions_log.append({"action": "delete_meal", "id": mid, "status": r.status_code})
                 if r.status_code == 200:
                     applied_count += 1
 
@@ -146,6 +158,7 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
                     "metadata": wupd.get("metadata") or {},
                 },
             )
+            actions_log.append({"action": "update_workout", "id": wid, "status": r.status_code})
             if r.status_code == 200:
                 applied_count += 1
 
@@ -153,6 +166,7 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
             wid = wd.get("id")
             if wid:
                 r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}", headers=headers)
+                actions_log.append({"action": "delete_workout", "id": wid, "status": r.status_code})
                 if r.status_code == 200:
                     applied_count += 1
 
@@ -160,31 +174,57 @@ async def _apply_to_diary_and_notify(parsed: dict, user_id: str) -> dict:
         parsed["applied"] = applied_count > 0
         parsed["summary"] = summary
 
+        if trace:
+            await trace.add_step(
+                "diary_apply",
+                "Запись в дневник (diary-service)",
+                status="ok" if applied_count > 0 else "warn",
+                duration_ms=int((time.monotonic() - t_apply) * 1000),
+                input_payload={"entry_date": entry_date, "operations": len(actions_log)},
+                output_payload={"applied_count": applied_count, "summary": summary, "actions": actions_log},
+            )
+
+        t_push = time.monotonic()
         try:
-            if applied_count > 0:
-                await client.post(
-                    f"{DIARY_SERVICE_URL}/api/diary/push/notify",
-                    headers=headers,
-                    json={
-                        "title": "CaloriCheck · Готово",
-                        "body": summary or "Запись добавлена в дневник",
-                        "url": "/",
-                        "tag": "caloricheck-voice",
-                    },
-                )
-            else:
-                await client.post(
-                    f"{DIARY_SERVICE_URL}/api/diary/push/notify",
-                    headers=headers,
-                    json={
-                        "title": "CaloriCheck · Нужно уточнение",
-                        "body": parsed.get("assistant_note") or "Не удалось распознать продукты.",
-                        "url": "/",
-                        "tag": "caloricheck-voice",
-                    },
+            push_payload = (
+                {
+                    "title": "CaloriCheck · Готово",
+                    "body": summary or "Запись добавлена в дневник",
+                    "url": "/",
+                    "tag": "caloricheck-voice",
+                }
+                if applied_count > 0
+                else {
+                    "title": "CaloriCheck · Нужно уточнение",
+                    "body": parsed.get("assistant_note") or "Не удалось распознать продукты.",
+                    "url": "/",
+                    "tag": "caloricheck-voice",
+                }
+            )
+            pr = await client.post(
+                f"{DIARY_SERVICE_URL}/api/diary/push/notify",
+                headers=headers,
+                json=push_payload,
+            )
+            if trace:
+                await trace.add_step(
+                    "web_push",
+                    "Отправка Web Push",
+                    status="ok" if pr.status_code < 400 else "error",
+                    duration_ms=int((time.monotonic() - t_push) * 1000),
+                    input_payload=push_payload,
+                    output_payload={"http_status": pr.status_code},
                 )
         except Exception as exc:
             logger.warning("Push notify failed: %s", exc)
+            if trace:
+                await trace.add_step(
+                    "web_push",
+                    "Отправка Web Push",
+                    status="error",
+                    duration_ms=int((time.monotonic() - t_push) * 1000),
+                    error_text=str(exc),
+                )
 
     return parsed
 
@@ -196,17 +236,39 @@ async def _run_voice_job(
     timezone: str,
     weight_kg: float,
     user_id: str,
+    username: str,
 ) -> None:
+    trace = TraceRecorder(job_id=job_id, user_id=user_id, username=username, model=LLM_MODEL)
+    await trace.start()
+    await trace.add_step(
+        "audio_received",
+        "Получено голосовое сообщение",
+        input_payload={"bytes": len(audio_bytes), "format": ext, "timezone": timezone, "weight_kg": weight_kg},
+    )
+
     try:
         logger.info("Job %s started (user=%s, bytes=%d, ext=%s)", job_id, user_id, len(audio_bytes), ext)
+        t_stt = time.monotonic()
         transcript = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes, ext)
+        stt_ms = int((time.monotonic() - t_stt) * 1000)
         logger.info("Job %s transcript: %r", job_id, transcript)
 
+        await trace.add_step(
+            "stt_whisper",
+            "Расшифровка речи (faster-whisper)",
+            status="ok" if transcript else "warn",
+            duration_ms=stt_ms,
+            input_payload={"model": os.getenv("WHISPER_MODEL", "small"), "bytes": len(audio_bytes)},
+            output_payload={"transcript": transcript},
+        )
+        if transcript:
+            await trace.update_transcript(transcript)
+
         if not transcript:
-            _jobs[job_id].update(
-                status="clarify",
-                detail="Речь не распознана. Попробуй сказать чуть громче и ближе к микрофону.",
-            )
+            msg = "Речь не распознана. Попробуй сказать чуть громче и ближе к микрофону."
+            _jobs[job_id].update(status="clarify", detail=msg)
+            await trace.finish("clarify", result_summary={"detail": msg})
+            await emit_log("warn", "Empty Whisper transcript", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
 
         parsed = await run_nutrition_agent(
@@ -214,8 +276,9 @@ async def _run_voice_job(
             timezone=timezone,
             weight_kg=weight_kg,
             user_id=user_id,
+            trace=trace,
         )
-        result = await _apply_to_diary_and_notify(parsed, user_id)
+        result = await _apply_to_diary_and_notify(parsed, user_id, trace=trace)
         logger.info(
             "Job %s finished: applied=%s summary=%r",
             job_id,
@@ -231,20 +294,36 @@ async def _run_voice_job(
                 transcript=transcript,
                 result=result,
             )
+            await trace.finish(
+                "done",
+                transcript=transcript,
+                result_summary={"entry_date": result.get("entry_date"), "summary": result.get("summary")},
+            )
+            await emit_log(
+                "info",
+                f"Voice job done: {result.get('summary')}",
+                method="POST",
+                path="/api/ai/parse-voice",
+                status_code=200,
+                user_id=user_id,
+                trace_id=trace.trace_id,
+            )
         else:
+            detail = result.get("assistant_note") or f"Распознано: «{transcript}» — уточни продукты."
             _jobs[job_id].update(
                 status="clarify",
                 entry_date=result.get("entry_date"),
-                detail=result.get("assistant_note") or f"Распознано: «{transcript}» — уточни продукты.",
+                detail=detail,
                 transcript=transcript,
                 result=result,
             )
+            await trace.finish("clarify", transcript=transcript, result_summary={"detail": detail})
+            await emit_log("warn", f"Voice job needs clarification: {detail}", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
     except Exception as exc:
         logger.exception("Job %s failed", job_id)
-        _jobs[job_id].update(
-            status="error",
-            detail=f"Ошибка на сервере: {exc}",
-        )
+        _jobs[job_id].update(status="error", detail=f"Ошибка на сервере: {exc}")
+        await trace.finish("error", error_text=str(exc))
+        await emit_log("error", f"Voice job failed: {exc}", path="/api/ai/parse-voice", status_code=500, user_id=user_id, trace_id=trace.trace_id)
 
 
 @app.get("/health")
@@ -252,7 +331,7 @@ async def health():
     return {
         "status": "ok",
         "service": "ai-orchestrator",
-        "llm_model": os.getenv("LLM_MODEL", "qwen3.5-35b-a3b"),
+        "llm_model": LLM_MODEL,
         "llm_base_url": os.getenv("LLM_BASE_URL", "http://host.docker.internal:1234/v1"),
     }
 
@@ -261,19 +340,38 @@ async def health():
 async def parse_text(
     req: ParseTextRequest,
     x_user_id: str = Header(default="", alias="X-User-ID"),
+    x_username: str = Header(default="", alias="X-Username"),
 ):
     if not req.text.strip():
         raise HTTPException(status_code=400, detail="text is required")
+    job_id = str(uuid.uuid4())
+    trace = TraceRecorder(
+        job_id=job_id,
+        user_id=x_user_id,
+        username=x_username,
+        model=LLM_MODEL,
+        transcript=req.text.strip(),
+    )
+    await trace.start()
     try:
         parsed = await run_nutrition_agent(
             text=req.text.strip(),
             timezone=req.timezone,
             weight_kg=req.weight_kg,
             user_id=x_user_id,
+            trace=trace,
         )
-        return await _apply_to_diary_and_notify(parsed, x_user_id)
+        res = await _apply_to_diary_and_notify(parsed, x_user_id, trace=trace)
+        await trace.finish(
+            "done" if res.get("applied") else "clarify",
+            transcript=req.text.strip(),
+            result_summary={"entry_date": res.get("entry_date"), "summary": res.get("summary")},
+        )
+        return res
     except Exception as e:
         logger.exception("parse-text failed")
+        await trace.finish("error", error_text=str(e))
+        await emit_log("error", f"parse-text failed: {e}", method="POST", path="/api/ai/parse-text", status_code=502, user_id=x_user_id, trace_id=trace.trace_id)
         raise HTTPException(status_code=502, detail=f"AI orchestration failed: {e}")
 
 
@@ -283,6 +381,7 @@ async def parse_voice(
     timezone: str = Form("Europe/Kyiv"),
     weight_kg: float = Form(75.0),
     x_user_id: str = Header(default="", alias="X-User-ID"),
+    x_username: str = Header(default="", alias="X-Username"),
 ):
     data = await audio.read()
     if not data:
@@ -301,7 +400,7 @@ async def parse_voice(
         "created_ts": time.time(),
     }
 
-    asyncio.create_task(_run_voice_job(job_id, data, ext, timezone, weight_kg, x_user_id))
+    asyncio.create_task(_run_voice_job(job_id, data, ext, timezone, weight_kg, x_user_id, x_username))
     return JSONResponse(status_code=202, content={"job_id": job_id, "status": "processing"})
 
 
