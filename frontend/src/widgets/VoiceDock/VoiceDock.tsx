@@ -29,18 +29,17 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
   } = useVoiceCapture();
   const submitVoiceBlob = useVoiceQueueStore((s) => s.submitVoiceBlob);
   const [quickReady, setQuickReady] = useState(false);
-  const [closingMode, setClosingMode] = useState<'none' | 'done' | 'cancel'>('none');
+  const [closingMode, setClosingMode] = useState<'none' | 'confirm' | 'fly' | 'cancel'>('none');
   const quickTriggeredRef = useRef(false);
-  const closeTimerRef = useRef<number | null>(null);
+  const closeTimersRef = useRef<number[]>([]);
 
   const isRecording = status === 'recording';
+  const isDoneFlow = closingMode === 'confirm' || closingMode === 'fly';
   const showOverlay = isRecording || quickReady || closingMode !== 'none';
 
   useEffect(() => {
     return () => {
-      if (closeTimerRef.current !== null) {
-        window.clearTimeout(closeTimerRef.current);
-      }
+      closeTimersRef.current.forEach((id) => window.clearTimeout(id));
     };
   }, []);
 
@@ -71,9 +70,11 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
     setClosingMode('cancel');
     setQuickReady(false);
     cancelRecording();
-    closeTimerRef.current = window.setTimeout(() => {
-      setClosingMode('none');
-    }, 220);
+    closeTimersRef.current.push(
+      window.setTimeout(() => {
+        setClosingMode('none');
+      }, 240),
+    );
   };
 
   useEffect(() => {
@@ -101,16 +102,29 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
 
   const handleFinish = async () => {
     if (closingMode !== 'none') return;
-    setClosingMode('done');
+    // Phase 1 (0–180ms): crisp confirmation check + emerald ripple inside orb
+    setClosingMode('confirm');
     setQuickReady(false);
     void requestNotificationPermission();
-    const blob = await stopRecording();
+    const blobPromise = stopRecording();
+
+    // Phase 2 (180–540ms): orb smoothly glides upward to the top progress pill as backdrop dissolves
+    closeTimersRef.current.push(
+      window.setTimeout(() => {
+        setClosingMode('fly');
+      }, 180),
+    );
+
+    const blob = await blobPromise;
     if (blob && blob.size > 0) {
       submitVoiceBlob(blob, timezone, weightKg);
     }
-    closeTimerRef.current = window.setTimeout(() => {
-      setClosingMode('none');
-    }, 340);
+
+    closeTimersRef.current.push(
+      window.setTimeout(() => {
+        setClosingMode('none');
+      }, 540),
+    );
   };
 
   const orbScale = 1 + audioLevel * 0.22;
@@ -152,36 +166,40 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
         </div>
       </div>
 
-      {/* Calm, Organic Conversational Voice Orb Overlay — smooth glide-out transition on Done */}
+      {/* Calm, Organic Conversational Voice Orb Overlay — 2-phase cinematic glide-out to main screen */}
       {showOverlay && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Голосовая запись"
-          className={`fixed inset-0 z-50 flex flex-col items-center justify-between bg-background/95 backdrop-blur-2xl px-6 py-10 transition-all ease-out ${
-            closingMode === 'done'
-              ? 'duration-300 opacity-0 pointer-events-none'
+          className={`fixed inset-0 z-50 flex flex-col items-center justify-between px-6 py-10 transition-all ${
+            closingMode === 'fly'
+              ? 'duration-[360ms] ease-[cubic-bezier(0.32,0.72,0,1)] bg-background/0 backdrop-blur-0 opacity-0 pointer-events-none'
               : closingMode === 'cancel'
-                ? 'duration-200 opacity-0 scale-[0.97] pointer-events-none'
-                : 'animate-overlay-enter'
+                ? 'duration-200 ease-out bg-background/0 backdrop-blur-0 opacity-0 scale-[0.95] pointer-events-none'
+                : 'bg-background/95 backdrop-blur-2xl animate-overlay-enter'
           }`}
         >
-          <div className="w-full max-w-md flex items-center justify-between">
+          <div
+            className={`w-full max-w-md flex items-center justify-between transition-all duration-200 ${
+              isDoneFlow ? 'opacity-0 -translate-y-2' : 'opacity-100 translate-y-0'
+            }`}
+          >
             <span className="text-xs font-medium tracking-wide text-muted-foreground">
-              {closingMode === 'done'
-                ? 'Отправлено в обработку'
-                : isRecording
-                  ? 'Голосовая запись'
-                  : 'Быстрый запуск'}
+              {isRecording ? 'Голосовая запись' : 'Быстрый запуск'}
             </span>
             <span className="font-mono text-xs tabular-nums text-primary">
-              {closingMode === 'done' ? '✓' : isRecording ? formatTimer(elapsedSec) : 'Готов'}
+              {isRecording ? formatTimer(elapsedSec) : 'Готов'}
             </span>
           </div>
 
           <div
-            className={`flex flex-col items-center gap-10 transition-all duration-300 ease-out ${
-              closingMode === 'done' ? '-translate-y-16 scale-75 opacity-0' : 'translate-y-0 scale-100 opacity-100'
+            className={`flex flex-col items-center gap-10 transition-all ${
+              closingMode === 'fly'
+                ? 'duration-[360ms] ease-[cubic-bezier(0.32,0.72,0,1)] -translate-y-[38vh] scale-[0.26] opacity-0'
+                : closingMode === 'confirm'
+                  ? 'duration-150 ease-out scale-[1.04]'
+                  : 'duration-200 translate-y-0 scale-100 opacity-100'
             }`}
           >
             <button
@@ -201,8 +219,11 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
                 }}
               />
 
-              {/* Concentric soundwave ripples while speaking */}
-              {isRecording && (
+              {/* Concentric soundwave ripples while speaking or confirmation burst on Done */}
+              {isDoneFlow && (
+                <div className="absolute h-40 w-40 rounded-full border-2 border-primary animate-confirm-ring" />
+              )}
+              {isRecording && !isDoneFlow && (
                 <>
                   <div
                     className="absolute h-40 w-40 rounded-full border border-primary/35 animate-orb-ripple"
@@ -251,8 +272,8 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
                 </div>
 
                 {/* Live 5-bar reactive voice waveform inside orb */}
-                {closingMode === 'done' ? (
-                  <Check className="relative z-10 h-11 w-11 text-emerald-950 stroke-[2.5]" />
+                {isDoneFlow ? (
+                  <Check className="relative z-10 h-12 w-12 text-emerald-950 stroke-[2.75] animate-check-pop" />
                 ) : isRecording ? (
                   <div className="relative z-10 flex items-center gap-1.5 h-10" aria-hidden="true">
                     {[0.55, 0.9, 1.15, 0.85, 0.5].map((weight, idx) => {
@@ -272,7 +293,11 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
               </div>
             </button>
 
-            <div className="text-center space-y-2 max-w-xs">
+            <div
+              className={`text-center space-y-2 max-w-xs transition-all duration-200 ${
+                isDoneFlow ? 'opacity-0 translate-y-2' : 'opacity-100 translate-y-0'
+              }`}
+            >
               <p className="text-lg font-semibold tracking-tight text-foreground">
                 {isRecording ? 'Слушаю' : 'Нажми, чтобы говорить'}
               </p>
@@ -304,7 +329,7 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
             >
               <X className="h-5 w-5" />
             </Button>
-            {isRecording || closingMode === 'done' ? (
+            {isRecording || isDoneFlow ? (
               <Button
                 type="button"
                 size="lg"

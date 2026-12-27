@@ -130,6 +130,32 @@
   }
 }
 
+@keyframes check-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.45) rotate(-14deg);
+  }
+  65% {
+    opacity: 1;
+    transform: scale(1.12) rotate(3deg);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes confirm-ring {
+  0% {
+    opacity: 0.75;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.95);
+  }
+}
+
 .animate-orb-spin {
   animation: orb-spin 4s linear infinite;
 }
@@ -164,6 +190,14 @@
 
 .animate-pill-enter {
   animation: pill-enter 300ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-check-pop {
+  animation: check-pop 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-confirm-ring {
+  animation: confirm-ring 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .no-scrollbar::-webkit-scrollbar {

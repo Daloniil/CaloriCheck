@@ -32,16 +32,28 @@ export function App() {
     }
   }, [token]);
 
-  // Silently refresh current day whenever user returns to the PWA (e.g. after tapping a push notification)
+  // Silently refresh current day & flush any offline voice queue whenever user returns or regains network
   useEffect(() => {
     if (!token) return;
+    const queue = useVoiceQueueStore.getState();
+    void queue.syncOfflineCount();
+    void queue.flushOfflineQueue();
+
+    const onOnline = () => {
+      void useVoiceQueueStore.getState().flushOfflineQueue();
+    };
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void useDiaryStore.getState().fetchDay();
+        void useVoiceQueueStore.getState().flushOfflineQueue();
       }
     };
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
   }, [token]);
 
   if (isHydrating) {

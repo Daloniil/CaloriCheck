@@ -1,6 +1,12 @@
 import { create } from 'zustand';
-import { apiRequest } from '@/shared/api/client';
+import { ApiError, apiRequest } from '@/shared/api/client';
 import { useDiaryStore, type AIParsedDraft } from '@/entities/diary/model/store';
+import {
+  countOfflineVoices,
+  enqueueOfflineVoice,
+  listOfflineVoices,
+  removeOfflineVoice,
+} from '@/shared/lib/offlineVoiceQueue';
 
 export interface NotificationItem {
   id: string;
@@ -49,10 +55,13 @@ interface JobPollResponse {
 
 interface VoiceQueueState {
   pendingCount: number;
+  offlineCount: number;
   activeProgress: ActiveJobProgress | null;
   activeToast: NotificationItem | null;
   notifications: NotificationItem[];
   submitVoiceBlob: (blob: Blob, timezone: string, weightKg: number) => void;
+  syncOfflineCount: () => Promise<void>;
+  flushOfflineQueue: () => Promise<void>;
   dismissToast: () => void;
   markAllRead: () => void;
   clearNotifications: () => void;
@@ -84,12 +93,41 @@ function sleep(ms: number): Promise<void> {
 }
 
 let autoDismissTimer: number | null = null;
+let isFlushingOffline = false;
 
-export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
+export const useVoiceQueueStore = create<VoiceQueueState>((set, get) => ({
   pendingCount: 0,
+  offlineCount: 0,
   activeProgress: null,
   activeToast: null,
   notifications: loadNotifications(),
+
+  syncOfflineCount: async () => {
+    const cnt = await countOfflineVoices();
+    set({ offlineCount: cnt });
+  },
+
+  flushOfflineQueue: async () => {
+    if (isFlushingOffline) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    isFlushingOffline = true;
+    try {
+      const queued = await listOfflineVoices();
+      set({ offlineCount: queued.length });
+      if (queued.length === 0) return;
+
+      for (const item of queued) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        await removeOfflineVoice(item.id);
+        set((s) => ({ offlineCount: Math.max(0, s.offlineCount - 1) }));
+        get().submitVoiceBlob(item.blob, item.timezone, item.weightKg);
+      }
+    } finally {
+      isFlushingOffline = false;
+      const remaining = await countOfflineVoices();
+      set({ offlineCount: remaining });
+    }
+  },
 
   dismissToast: () => {
     if (autoDismissTimer !== null) {
@@ -118,6 +156,46 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
       autoDismissTimer = null;
     }
 
+    const pushNotice = (item: Omit<NotificationItem, 'id' | 'createdAt' | 'read'>) => {
+      const notice: NotificationItem = {
+        ...item,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+        read: false,
+      };
+      set((s) => {
+        const nextList = [notice, ...s.notifications].slice(0, 40);
+        saveNotifications(nextList);
+        return { notifications: nextList, activeToast: notice };
+      });
+      autoDismissTimer = window.setTimeout(() => {
+        set((s) => (s.activeToast?.id === notice.id ? { activeToast: null } : s));
+      }, 4500);
+    };
+
+    // Offline-first: if offline right now, persist audio blob in IndexedDB and auto-send once online
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      void (async () => {
+        try {
+          await enqueueOfflineVoice(blob, timezone, weightKg);
+          const cnt = await countOfflineVoices();
+          set({ offlineCount: cnt });
+          pushNotice({
+            kind: 'clarify',
+            title: 'Сохранено офлайн',
+            detail: 'Отправим запись автоматически, когда появится интернет.',
+          });
+        } catch {
+          pushNotice({
+            kind: 'error',
+            title: 'Нет сети',
+            detail: 'Не удалось сохранить запись в офлайн-очередь.',
+          });
+        }
+      })();
+      return;
+    }
+
     const jobStartedAt = Date.now();
     set((s) => ({
       pendingCount: s.pendingCount + 1,
@@ -133,23 +211,7 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
     }));
 
     void (async () => {
-      const pushNotice = (item: Omit<NotificationItem, 'id' | 'createdAt' | 'read'>) => {
-        const notice: NotificationItem = {
-          ...item,
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          createdAt: new Date().toISOString(),
-          read: false,
-        };
-        set((s) => {
-          const nextList = [notice, ...s.notifications].slice(0, 40);
-          saveNotifications(nextList);
-          return { notifications: nextList, activeToast: notice };
-        });
-        autoDismissTimer = window.setTimeout(() => {
-          set((s) => (s.activeToast?.id === notice.id ? { activeToast: null } : s));
-        }, 4500);
-      };
-
+      let uploaded = false;
       try {
         const ext = blob.type.includes('mp4') ? 'mp4' : 'webm';
         const form = new FormData();
@@ -162,6 +224,7 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
           method: 'POST',
           body: form,
         });
+        uploaded = true;
 
         set((s) => ({
           activeProgress: {
@@ -279,6 +342,24 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
           detail: 'Сервер обрабатывает запись слишком долго. Проверь дневник через минуту.',
         });
       } catch (err) {
+        const isTransientNetwork =
+          !uploaded &&
+          (!(err instanceof ApiError) || err.status >= 502 || err.status === 0);
+        if (isTransientNetwork) {
+          try {
+            await enqueueOfflineVoice(blob, timezone, weightKg);
+            const cnt = await countOfflineVoices();
+            set({ offlineCount: cnt });
+            pushNotice({
+              kind: 'clarify',
+              title: 'Сохранено в очередь',
+              detail: 'Нет связи с сервером — отправим автоматически, когда сеть вернётся.',
+            });
+            return;
+          } catch {
+            // Fall through to error notice
+          }
+        }
         pushNotice({
           kind: 'error',
           title: 'Ошибка отправки',

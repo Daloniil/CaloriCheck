@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2 } from 'lucide-react';
+import { AlertCircle, CheckCircle2, CloudUpload, WifiOff } from 'lucide-react';
 import { useVoiceQueueStore } from '@/entities/diary/model/voiceQueue';
 
 interface BackgroundStatusBarProps {
@@ -18,7 +18,8 @@ function formatEta(elapsedSec: number, displayPct: number): string {
 }
 
 export function BackgroundStatusBar({ onOpenNotifications }: BackgroundStatusBarProps) {
-  const { pendingCount, activeProgress, activeToast, dismissToast } = useVoiceQueueStore();
+  const { pendingCount, offlineCount, activeProgress, activeToast, dismissToast, flushOfflineQueue } =
+    useVoiceQueueStore();
   const [visualPct, setVisualPct] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -48,7 +49,7 @@ export function BackgroundStatusBar({ onOpenNotifications }: BackgroundStatusBar
     return () => window.clearInterval(id);
   }, [activeProgress, pendingCount]);
 
-  if (pendingCount === 0 && !activeToast) return null;
+  if (pendingCount === 0 && offlineCount === 0 && !activeToast) return null;
 
   const shownPct = Math.min(99, Math.max(1, Math.round(visualPct || activeProgress?.progress || 5)));
   const elapsedSec = activeProgress ? Math.max(0, Math.round((nowMs - activeProgress.startedAt) / 1000)) : 0;
@@ -101,6 +102,30 @@ export function BackgroundStatusBar({ onOpenNotifications }: BackgroundStatusBar
               <span>{etaText}</span>
             </div>
           </div>
+        )}
+
+        {pendingCount === 0 && offlineCount > 0 && (
+          <button
+            type="button"
+            onClick={() => void flushOfflineQueue()}
+            role="status"
+            aria-live="polite"
+            className="animate-pill-enter pointer-events-auto w-full flex items-center justify-between gap-2 rounded-full border border-warning/45 bg-card/95 backdrop-blur-xl px-3.5 py-2 shadow-xl text-left transition-transform active:scale-95"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {typeof navigator !== 'undefined' && navigator.onLine ? (
+                <CloudUpload className="h-3.5 w-3.5 shrink-0 text-primary" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5 shrink-0 text-warning" />
+              )}
+              <span className="text-[11px] font-medium text-foreground truncate">
+                В офлайн-очереди: {offlineCount}
+              </span>
+            </div>
+            <span className="text-[10px] text-muted-foreground shrink-0">
+              {typeof navigator !== 'undefined' && navigator.onLine ? 'Отправить' : 'Ждём сеть'}
+            </span>
+          </button>
         )}
 
         {activeToast && (
