@@ -77,6 +77,7 @@ func mustProxy(rawURL string) *httputil.ReverseProxy {
 		log.Fatalf("invalid upstream url %s: %v", rawURL, err)
 	}
 	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
 	proxy.Transport = &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -345,6 +346,7 @@ func main() {
 	mux.HandleFunc("/admin", notFound)
 
 	// Public auth & Apple Health webhook routes (health uses per-user X-API-Key)
+	mux.Handle("POST /api/auth/logout-all", requireJWT(jwtSecret, authProxy))
 	mux.Handle("/api/auth/", authProxy)
 	mux.Handle("/api/health/", diaryProxy)
 

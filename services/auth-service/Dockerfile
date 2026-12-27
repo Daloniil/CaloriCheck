@@ -3,7 +3,7 @@ WORKDIR /app
 COPY go.mod go.sum* ./
 RUN go mod download
 COPY . .
-RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -o /auth-service ./main.go
+RUN go mod tidy && CGO_ENABLED=0 GOOS=linux go build -o /auth-service .
 
 FROM alpine:3.21
 RUN apk --no-cache add ca-certificates

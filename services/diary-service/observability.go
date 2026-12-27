@@ -150,16 +150,8 @@ func (s *Server) handleInternalIngestLog(w http.ResponseWriter, r *http.Request)
 	if len(req.Metadata) == 0 {
 		req.Metadata = json.RawMessage(`{}`)
 	}
-
-	_, err := s.db.Exec(r.Context(), `
-		INSERT INTO service_logs (service, level, message, method, path, status_code, duration_ms, user_id, trace_id, metadata)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
-	`, req.Service, strings.ToLower(req.Level), req.Message, req.Method, req.Path,
-		req.StatusCode, req.DurationMs, req.UserID, req.TraceID, req.Metadata)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to store log")
-		return
-	}
+	req.Level = strings.ToLower(req.Level)
+	enqueueServiceLog(req)
 	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
 }
 

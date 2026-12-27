@@ -3,24 +3,21 @@ import json
 import logging
 import os
 import re
-import sys
 import time
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Annotated, Callable, TypedDict
 from zoneinfo import ZoneInfo
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
 from app.pipeline import normalize_and_check_math
 from app.telemetry import TraceRecorder
+from app.tools_local import build_agent_tools
 
 logger = logging.getLogger("caloricheck.agent")
-MCP_ROOT = Path(__file__).resolve().parents[1] / "mcp-servers"
 
 SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог CaloriCheck. В приложении НЕТ группировки в «завтрак/обед/ужин» — ведётся простой плоский список блюд/напитков и тренировок.
 
@@ -217,296 +214,266 @@ async def run_nutrition_agent(
     llm_model = os.getenv("LLM_MODEL", "qwen3.5-35b-a3b")
     today_iso, date_ctx = _build_date_context(timezone)
 
-    mcp_config = {
-        "datetime": {
-            "command": sys.executable,
-            "args": [str(MCP_ROOT / "mcp-datetime" / "server.py")],
-            "transport": "stdio",
-        },
-        "nutrition": {
-            "command": sys.executable,
-            "args": [str(MCP_ROOT / "mcp-nutrition" / "server.py")],
-            "transport": "stdio",
-            "env": {**os.environ},
-        },
-        "workout": {
-            "command": sys.executable,
-            "args": [str(MCP_ROOT / "mcp-workout" / "server.py")],
-            "transport": "stdio",
-        },
-        "diary": {
-            "command": sys.executable,
-            "args": [str(MCP_ROOT / "mcp-diary" / "server.py")],
-            "transport": "stdio",
-            "env": {
-                **os.environ,
-                "CALORICHECK_USER_ID": user_id,
-            },
-        },
-    }
+    # Zero-overhead in-process async tools (replaces spawning 4 stdio Python subprocesses per request)
+    tools = build_agent_tools(user_id)
+    tools_by_name = {t.name: t for t in tools}
 
-    async with MultiServerMCPClient(mcp_config) as client:
-        tools = [t for t in client.get_tools() if t.name != "calculate_portion"]
-        tools_by_name = {t.name: t for t in tools}
+    base_llm = ChatOpenAI(
+        base_url=llm_base_url,
+        api_key=llm_api_key,
+        model=llm_model,
+        temperature=0.0,
+        timeout=45,
+        max_retries=0,
+    )
+    llm = base_llm.bind_tools(tools)
 
-        base_llm = ChatOpenAI(
-            base_url=llm_base_url,
-            api_key=llm_api_key,
-            model=llm_model,
-            temperature=0.0,
-            timeout=45,
-            max_retries=0,
+    llm_turn = 0
+    food_search_cache: dict[str, str] = {}
+    diary_day_cache: dict[str, str] = {}
+    diary_foods_by_id: dict[str, dict] = {}
+    food_search_count = 0
+    MAX_FOOD_SEARCHES = 16
+
+    async def agent_node(state: AgentState):
+        nonlocal llm_turn
+        llm_turn += 1
+        if on_progress:
+            pct = min(75, 44 + (llm_turn - 1) * 14)
+            lbl = "Анализирую запрос…" if llm_turn == 1 else "Формирую запись…"
+            on_progress(pct, lbl)
+
+        t0 = time.monotonic()
+        has_food_results = any(
+            isinstance(m, ToolMessage) and m.name in ("search_food_nutrition", "estimate_workout_calories")
+            for m in state["messages"]
         )
-        llm = base_llm.bind_tools(tools)
+        force_fast_json = has_food_results or llm_turn >= 3
+        used_fast_json = False
 
-        llm_turn = 0
-        food_search_cache: dict[str, str] = {}
-        diary_day_cache: dict[str, str] = {}
-        diary_foods_by_id: dict[str, dict] = {}
-        food_search_count = 0
-        MAX_FOOD_SEARCHES = 16
-
-        async def agent_node(state: AgentState):
-            nonlocal llm_turn
-            llm_turn += 1
-            if on_progress:
-                pct = min(75, 44 + (llm_turn - 1) * 14)
-                lbl = "Анализирую запрос…" if llm_turn == 1 else "Формирую запись…"
-                on_progress(pct, lbl)
-
-            t0 = time.monotonic()
-            # Force fast non-thinking JSON synthesis once food searches or >= 2 tool rounds have finished
-            has_food_results = any(
-                isinstance(m, ToolMessage) and m.name in ("search_food_nutrition", "estimate_workout_calories")
-                for m in state["messages"]
-            )
-            force_fast_json = has_food_results or llm_turn >= 3
-            used_fast_json = False
-
-            try:
-                if force_fast_json:
-                    used_fast_json = True
-                    fast_msgs = list(state["messages"]) + [
-                        HumanMessage(content="JSON"),
-                        _NO_THINK_PREFILL,
-                    ]
-                    resp = await base_llm.ainvoke(fast_msgs)
-                else:
-                    resp = await llm.ainvoke(state["messages"])
-            except Exception as exc:
-                logger.warning("LLM turn #%d failed (%s); fast non-thinking recovery", llm_turn, exc)
+        try:
+            if force_fast_json:
                 used_fast_json = True
-                fallback_msgs = list(state["messages"]) + [
+                fast_msgs = list(state["messages"]) + [
                     HumanMessage(content="JSON"),
                     _NO_THINK_PREFILL,
                 ]
-                resp = await base_llm.ainvoke(fallback_msgs)
+                resp = await base_llm.ainvoke(fast_msgs)
+            else:
+                resp = await llm.ainvoke(state["messages"])
+        except Exception as exc:
+            logger.warning("LLM turn #%d failed (%s); fast non-thinking recovery", llm_turn, exc)
+            used_fast_json = True
+            fallback_msgs = list(state["messages"]) + [
+                HumanMessage(content="JSON"),
+                _NO_THINK_PREFILL,
+            ]
+            resp = await base_llm.ainvoke(fallback_msgs)
 
-            dur_ms = int((time.monotonic() - t0) * 1000)
+        dur_ms = int((time.monotonic() - t0) * 1000)
 
-            if trace:
-                tool_calls = getattr(resp, "tool_calls", None) or []
-                content_str = _content_to_str(resp.content)
-                await trace.add_step(
-                    "llm_call",
-                    f"LLM шаг #{llm_turn}" + (" (быстрый JSON)" if used_fast_json else f" ({llm_model})"),
-                    status="ok",
-                    duration_ms=dur_ms,
-                    input_payload={
-                        "message_count": len(state["messages"]),
-                        "fast_json": used_fast_json,
-                    },
-                    output_payload={
-                        "tool_calls": [
-                            {"name": tc.get("name"), "args": tc.get("args")}
-                            for tc in tool_calls
-                        ],
-                        "content_preview": content_str[:1500] if content_str else "",
-                    },
-                )
-            return {"messages": [resp]}
+        if trace:
+            tool_calls = getattr(resp, "tool_calls", None) or []
+            content_str = _content_to_str(resp.content)
+            await trace.add_step(
+                "llm_call",
+                f"LLM шаг #{llm_turn}" + (" (быстрый JSON)" if used_fast_json else f" ({llm_model})"),
+                status="ok",
+                duration_ms=dur_ms,
+                input_payload={
+                    "message_count": len(state["messages"]),
+                    "fast_json": used_fast_json,
+                },
+                output_payload={
+                    "tool_calls": [
+                        {"name": tc.get("name"), "args": tc.get("args")}
+                        for tc in tool_calls
+                    ],
+                    "content_preview": content_str[:1500] if content_str else "",
+                },
+            )
+        return {"messages": [resp]}
 
-        async def _execute_single_tool(tc: dict) -> tuple[ToolMessage, dict]:
-            nonlocal food_search_count
-            name = tc.get("name", "unknown")
-            args = tc.get("args", {})
-            tc_id = tc.get("id", "")
-            tool = tools_by_name.get(name)
-            t0 = time.monotonic()
+    async def _execute_single_tool(tc: dict) -> tuple[ToolMessage, dict]:
+        nonlocal food_search_count
+        name = tc.get("name", "unknown")
+        args = tc.get("args", {})
+        tc_id = tc.get("id", "")
+        tool = tools_by_name.get(name)
+        t0 = time.monotonic()
 
-            if not tool:
-                err_msg = f"Unknown tool: {name}"
+        if not tool:
+            err_msg = f"Unknown tool: {name}"
+            return (
+                ToolMessage(content=err_msg, tool_call_id=tc_id, name=name),
+                {"name": name, "args": args, "status": "error", "dur_ms": 0, "error": err_msg},
+            )
+
+        if name == "get_diary_day":
+            dkey = str(args.get("date") or today_iso)
+            if dkey in diary_day_cache:
                 return (
-                    ToolMessage(content=err_msg, tool_call_id=tc_id, name=name),
-                    {"name": name, "args": args, "status": "error", "dur_ms": 0, "error": err_msg},
+                    ToolMessage(content=diary_day_cache[dkey], tool_call_id=tc_id, name=name),
+                    {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
                 )
 
-            # Hard cache get_diary_day so the model never wastes time re-reading the same day
+        if name == "search_food_nutrition":
+            cache_key = (
+                f"{str(args.get('query', '')).strip().lower()}|"
+                f"{str(args.get('english_query', '')).strip().lower()}"
+            )
+            if cache_key in food_search_cache:
+                return (
+                    ToolMessage(content=food_search_cache[cache_key], tool_call_id=tc_id, name=name),
+                    {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
+                )
+            if food_search_count >= MAX_FOOD_SEARCHES:
+                limit_out = json.dumps({"items": [], "note": "Используй стандартные КБЖУ (source: custom)."}, ensure_ascii=False)
+                return (
+                    ToolMessage(content=limit_out, tool_call_id=tc_id, name=name),
+                    {"name": name, "args": args, "status": "warn", "dur_ms": 0, "out": {"limit_reached": True}},
+                )
+            food_search_count += 1
+
+        try:
+            raw_out = await tool.ainvoke(args)
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            out_str = _content_to_str(raw_out)
+
             if name == "get_diary_day":
                 dkey = str(args.get("date") or today_iso)
-                if dkey in diary_day_cache:
-                    return (
-                        ToolMessage(content=diary_day_cache[dkey], tool_call_id=tc_id, name=name),
-                        {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
-                    )
+                diary_day_cache[dkey] = out_str
+                try:
+                    parsed_day = json.loads(out_str)
+                    for f in parsed_day.get("foods") or []:
+                        if isinstance(f, dict) and f.get("id"):
+                            diary_foods_by_id[str(f["id"])] = f
+                except Exception:
+                    pass
 
             if name == "search_food_nutrition":
                 cache_key = (
                     f"{str(args.get('query', '')).strip().lower()}|"
                     f"{str(args.get('english_query', '')).strip().lower()}"
                 )
-                if cache_key in food_search_cache:
-                    return (
-                        ToolMessage(content=food_search_cache[cache_key], tool_call_id=tc_id, name=name),
-                        {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
-                    )
-                if food_search_count >= MAX_FOOD_SEARCHES:
-                    limit_out = json.dumps({"items": [], "note": "Используй стандартные КБЖУ (source: custom)."}, ensure_ascii=False)
-                    return (
-                        ToolMessage(content=limit_out, tool_call_id=tc_id, name=name),
-                        {"name": name, "args": args, "status": "warn", "dur_ms": 0, "out": {"limit_reached": True}},
-                    )
-                food_search_count += 1
+                food_search_cache[cache_key] = out_str
 
             try:
-                raw_out = await tool.ainvoke(args)
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                out_str = _content_to_str(raw_out)
-
-                if name == "get_diary_day":
-                    dkey = str(args.get("date") or today_iso)
-                    diary_day_cache[dkey] = out_str
-                    try:
-                        parsed_day = json.loads(out_str)
-                        for f in parsed_day.get("foods") or []:
-                            if isinstance(f, dict) and f.get("id"):
-                                diary_foods_by_id[str(f["id"])] = f
-                    except Exception:
-                        pass
-
-                if name == "search_food_nutrition":
-                    cache_key = (
-                        f"{str(args.get('query', '')).strip().lower()}|"
-                        f"{str(args.get('english_query', '')).strip().lower()}"
-                    )
-                    food_search_cache[cache_key] = out_str
-
-                try:
-                    parsed_out = json.loads(out_str)
-                except Exception:
-                    parsed_out = {"result": out_str[:3000]}
-                return (
-                    ToolMessage(content=out_str, tool_call_id=tc_id, name=name),
-                    {"name": name, "args": args, "status": "ok", "dur_ms": dur_ms, "out": parsed_out},
-                )
-            except Exception as exc:
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                err_str = f"Tool error: {exc}"
-                return (
-                    ToolMessage(content=err_str, tool_call_id=tc_id, name=name),
-                    {"name": name, "args": args, "status": "error", "dur_ms": dur_ms, "error": err_str},
-                )
-
-        async def instrumented_tools_node(state: AgentState):
-            last = state["messages"][-1]
-            tool_calls = getattr(last, "tool_calls", None) or []
-            if not tool_calls:
-                return {"messages": []}
-
-            if on_progress:
-                names = {tc.get("name") for tc in tool_calls}
-                if "search_food_nutrition" in names:
-                    on_progress(58, f"Ищу калорийность ({len(tool_calls)} поз.)…")
-                elif "estimate_workout_calories" in names:
-                    on_progress(62, "Считаю тренировку…")
-                elif "get_diary_day" in names:
-                    on_progress(50, "Читаю записи дня…")
-                else:
-                    on_progress(52, "Выполняю инструменты…")
-
-            results = await asyncio.gather(*(_execute_single_tool(tc) for tc in tool_calls))
-            out_messages: list[BaseMessage] = []
-
-            for msg, meta in results:
-                out_messages.append(msg)
-                if trace:
-                    await trace.add_step(
-                        "tool_call",
-                        f"MCP: {meta['name']}",
-                        status=meta["status"],
-                        duration_ms=meta["dur_ms"],
-                        input_payload=meta["args"],
-                        output_payload=meta.get("out", {}),
-                        error_text=meta.get("error", ""),
-                    )
-
-            return {"messages": out_messages}
-
-        def should_continue(state: AgentState):
-            last = state["messages"][-1]
-            if getattr(last, "tool_calls", None) and llm_turn < 4:
-                return "tools"
-            return END
-
-        graph = StateGraph(AgentState)
-        graph.add_node("agent", agent_node)
-        graph.add_node("tools", instrumented_tools_node)
-        graph.set_entry_point("agent")
-        graph.add_conditional_edges("agent", should_continue, {"tools": "tools", END: END})
-        graph.add_edge("tools", "agent")
-        app = graph.compile()
-
-        user_prompt = json.dumps(
-            {**date_ctx, "weight_kg": weight_kg, "q": text},
-            ensure_ascii=False,
-        )
-
-        result = await app.ainvoke(
-            {
-                "messages": [
-                    SystemMessage(content=SYSTEM_PROMPT),
-                    HumanMessage(content=user_prompt),
-                ]
-            },
-            config={"recursion_limit": 10},
-        )
-
-        final_content = _content_to_str(result["messages"][-1].content)
-
-        try:
-            raw_parsed = _extract_json(final_content)
-            parsed = _expand_compact_diff(raw_parsed, diary_foods_by_id, today_iso, text)
-            normalize_and_check_math(parsed)
-            if on_progress:
-                on_progress(78, "Формирую запись…")
-            if trace:
-                await trace.add_step(
-                    "llm_parse",
-                    "Компактный дифф LLM",
-                    status="ok",
-                    output_payload=raw_parsed,
-                )
+                parsed_out = json.loads(out_str)
+            except Exception:
+                parsed_out = {"result": out_str[:3000]}
+            return (
+                ToolMessage(content=out_str, tool_call_id=tc_id, name=name),
+                {"name": name, "args": args, "status": "ok", "dur_ms": dur_ms, "out": parsed_out},
+            )
         except Exception as exc:
-            logger.warning("JSON extraction failed (%s). Raw output: %s", exc, final_content[:500])
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            err_str = f"Tool error: {exc}"
+            return (
+                ToolMessage(content=err_str, tool_call_id=tc_id, name=name),
+                {"name": name, "args": args, "status": "error", "dur_ms": dur_ms, "error": err_str},
+            )
+
+    async def instrumented_tools_node(state: AgentState):
+        last = state["messages"][-1]
+        tool_calls = getattr(last, "tool_calls", None) or []
+        if not tool_calls:
+            return {"messages": []}
+
+        if on_progress:
+            names = {tc.get("name") for tc in tool_calls}
+            if "search_food_nutrition" in names:
+                on_progress(58, f"Ищу калорийность ({len(tool_calls)} поз.)…")
+            elif "estimate_workout_calories" in names:
+                on_progress(62, "Считаю тренировку…")
+            elif "get_diary_day" in names:
+                on_progress(50, "Читаю записи дня…")
+            else:
+                on_progress(52, "Выполняю инструменты…")
+
+        results = await asyncio.gather(*(_execute_single_tool(tc) for tc in tool_calls))
+        out_messages: list[BaseMessage] = []
+
+        for msg, meta in results:
+            out_messages.append(msg)
             if trace:
                 await trace.add_step(
-                    "llm_parse",
-                    "Ошибка разбора JSON ответа",
-                    status="error",
-                    output_payload={"raw_output": final_content[:2000]},
-                    error_text=str(exc),
+                    "tool_call",
+                    f"Tool: {meta['name']}",
+                    status=meta["status"],
+                    duration_ms=meta["dur_ms"],
+                    input_payload=meta["args"],
+                    output_payload=meta.get("out", {}),
+                    error_text=meta.get("error", ""),
                 )
-            parsed = {
-                "entry_date": today_iso,
-                "date_label": today_iso,
-                "meals": [],
-                "workouts": [],
-                "meal_updates": [],
-                "meal_deletes": [],
-                "workout_updates": [],
-                "workout_deletes": [],
-                "assistant_note": "Не удалось структурировать ответ модели. Попробуй переформулировать.",
-                "transcript": text,
-            }
 
-        return parsed
+        return {"messages": out_messages}
+
+    def should_continue(state: AgentState):
+        last = state["messages"][-1]
+        if getattr(last, "tool_calls", None) and llm_turn < 4:
+            return "tools"
+        return END
+
+    graph = StateGraph(AgentState)
+    graph.add_node("agent", agent_node)
+    graph.add_node("tools", instrumented_tools_node)
+    graph.set_entry_point("agent")
+    graph.add_conditional_edges("agent", should_continue, {"tools": "tools", END: END})
+    graph.add_edge("tools", "agent")
+    app = graph.compile()
+
+    user_prompt = json.dumps(
+        {**date_ctx, "weight_kg": weight_kg, "q": text},
+        ensure_ascii=False,
+    )
+
+    result = await app.ainvoke(
+        {
+            "messages": [
+                SystemMessage(content=SYSTEM_PROMPT),
+                HumanMessage(content=user_prompt),
+            ]
+        },
+        config={"recursion_limit": 10},
+    )
+
+    final_content = _content_to_str(result["messages"][-1].content)
+
+    try:
+        raw_parsed = _extract_json(final_content)
+        parsed = _expand_compact_diff(raw_parsed, diary_foods_by_id, today_iso, text)
+        normalize_and_check_math(parsed)
+        if on_progress:
+            on_progress(78, "Формирую запись…")
+        if trace:
+            await trace.add_step(
+                "llm_parse",
+                "Компактный дифф LLM",
+                status="ok",
+                output_payload=raw_parsed,
+            )
+    except Exception as exc:
+        logger.warning("JSON extraction failed (%s). Raw output: %s", exc, final_content[:500])
+        if trace:
+            await trace.add_step(
+                "llm_parse",
+                "Ошибка разбора JSON ответа",
+                status="error",
+                output_payload={"raw_output": final_content[:2000]},
+                error_text=str(exc),
+            )
+        parsed = {
+            "entry_date": today_iso,
+            "date_label": today_iso,
+            "meals": [],
+            "workouts": [],
+            "meal_updates": [],
+            "meal_deletes": [],
+            "workout_updates": [],
+            "workout_deletes": [],
+            "assistant_note": "Не удалось структурировать ответ модели. Попробуй переформулировать.",
+            "transcript": text,
+        }
+
+    return parsed

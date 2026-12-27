@@ -56,9 +56,10 @@ func emitAuthLog(level, message, method, path string, status int, userID string)
 }
 
 type Server struct {
-	db        *pgxpool.Pool
-	jwtSecret []byte
-	accessTTL time.Duration
+	db         *pgxpool.Pool
+	jwtSecret  []byte
+	accessTTL  time.Duration
+	refreshTTL time.Duration
 }
 
 type User struct {
@@ -93,9 +94,10 @@ type authRequest struct {
 }
 
 type authResponse struct {
-	AccessToken string      `json:"access_token"`
-	User        User        `json:"user"`
-	Profile     UserProfile `json:"profile"`
+	AccessToken  string      `json:"access_token"`
+	RefreshToken string      `json:"refresh_token"`
+	User         User        `json:"user"`
+	Profile      UserProfile `json:"profile"`
 }
 
 type updateProfileRequest struct {
@@ -259,12 +261,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
 	}
+	refreshToken, err := s.createSession(ctx, u.ID, r.UserAgent())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create session")
+		return
+	}
 
 	emitAuthLog("info", "user registered: "+u.Username, "POST", "/api/auth/register", http.StatusCreated, u.ID)
 	writeJSON(w, http.StatusCreated, authResponse{
-		AccessToken: token,
-		User:        u,
-		Profile:     profile,
+		AccessToken:  token,
+		RefreshToken: refreshToken,
+		User:         u,
+		Profile:      profile,
 	})
 }
 
@@ -307,12 +315,18 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to generate token")
 		return
 	}
+	refreshToken, err := s.createSession(r.Context(), u.ID, r.UserAgent())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to create session")
+		return
+	}
 
 	emitAuthLog("info", "user logged in: "+u.Username, "POST", "/api/auth/login", http.StatusOK, u.ID)
 	writeJSON(w, http.StatusOK, authResponse{
-		AccessToken: token,
-		User:        u,
-		Profile:     profile,
+		AccessToken:  token,
+		RefreshToken: refreshToken,
+		User:         u,
+		Profile:      profile,
 	})
 }
 
@@ -410,10 +424,16 @@ func main() {
 	if jwtSecret == "" {
 		jwtSecret = "dev-secret-change-me"
 	}
-	ttlHours := 720
+	accessMin := 30
+	if v := os.Getenv("JWT_ACCESS_TTL_MIN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			accessMin = n
+		}
+	}
+	refreshHours := 720
 	if v := os.Getenv("JWT_REFRESH_TTL_HOURS"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			ttlHours = n
+			refreshHours = n
 		}
 	}
 
@@ -434,9 +454,13 @@ func main() {
 	defer pool.Close()
 
 	srv := &Server{
-		db:        pool,
-		jwtSecret: []byte(jwtSecret),
-		accessTTL: time.Duration(ttlHours) * time.Hour,
+		db:         pool,
+		jwtSecret:  []byte(jwtSecret),
+		accessTTL:  time.Duration(accessMin) * time.Minute,
+		refreshTTL: time.Duration(refreshHours) * time.Hour,
+	}
+	if err := srv.ensureSessionsSchema(ctx); err != nil {
+		log.Printf("warning: failed to initialize user_sessions schema: %v", err)
 	}
 
 	mux := http.NewServeMux()
@@ -445,6 +469,9 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/auth/register", srv.handleRegister)
 	mux.HandleFunc("POST /api/auth/login", srv.handleLogin)
+	mux.HandleFunc("POST /api/auth/refresh", srv.handleRefresh)
+	mux.HandleFunc("POST /api/auth/logout", srv.handleLogout)
+	mux.HandleFunc("POST /api/auth/logout-all", srv.handleLogoutAll)
 	mux.HandleFunc("GET /api/profile", srv.handleGetProfile)
 	mux.HandleFunc("PUT /api/profile", srv.handleUpdateProfile)
 

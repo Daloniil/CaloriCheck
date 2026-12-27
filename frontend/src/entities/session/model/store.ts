@@ -1,5 +1,11 @@
 import { create } from 'zustand';
-import { apiRequest, getStoredToken, setStoredToken } from '@/shared/api/client';
+import {
+  apiRequest,
+  getStoredRefreshToken,
+  getStoredToken,
+  setStoredRefreshToken,
+  setStoredToken,
+} from '@/shared/api/client';
 
 export interface User {
   id: string;
@@ -34,6 +40,7 @@ export interface RegisterPayload {
 
 interface AuthResponse {
   access_token: string;
+  refresh_token?: string;
   user: User;
   profile: UserProfile;
 }
@@ -49,6 +56,7 @@ interface SessionState {
   register: (payload: RegisterPayload) => Promise<void>;
   updateProfile: (patch: Partial<UserProfile>) => Promise<void>;
   logout: () => void;
+  logoutAll: () => Promise<void>;
 }
 
 export const useSessionStore = create<SessionState>((set) => ({
@@ -82,6 +90,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       body: JSON.stringify({ username, password }),
     });
     setStoredToken(data.access_token);
+    if (data.refresh_token) setStoredRefreshToken(data.refresh_token);
     set({ token: data.access_token, user: data.user, profile: data.profile });
   },
 
@@ -92,6 +101,7 @@ export const useSessionStore = create<SessionState>((set) => ({
       body: JSON.stringify(payload),
     });
     setStoredToken(data.access_token);
+    if (data.refresh_token) setStoredRefreshToken(data.refresh_token);
     set({ token: data.access_token, user: data.user, profile: data.profile });
   },
 
@@ -104,7 +114,27 @@ export const useSessionStore = create<SessionState>((set) => ({
   },
 
   logout: () => {
+    const refresh = getStoredRefreshToken();
+    if (refresh) {
+      void fetch('/api/auth/logout', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refresh }),
+      }).catch(() => {});
+    }
     setStoredToken(null);
+    setStoredRefreshToken(null);
+    set({ token: null, user: null, profile: null, error: null });
+  },
+
+  logoutAll: async () => {
+    try {
+      await apiRequest('/api/auth/logout-all', { method: 'POST' });
+    } catch {
+      // Best-effort revocation
+    }
+    setStoredToken(null);
+    setStoredRefreshToken(null);
     set({ token: null, user: null, profile: null, error: null });
   },
 }));

@@ -174,65 +174,103 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
           },
         }));
 
-        // 2. Poll lightweight job status every 2s (up to 3 minutes, tolerating brief network blips)
+        const handleJobUpdate = async (job: JobPollResponse): Promise<boolean> => {
+          if (job.status === 'processing') {
+            set((s) => ({
+              activeProgress: {
+                progress: Math.max(s.activeProgress?.progress ?? 8, job.progress ?? 12),
+                nextCap: job.next_cap ?? Math.min(98, (job.progress ?? 12) + 12),
+                stageLabel: job.stage_label || s.activeProgress?.stageLabel || 'Обрабатываю…',
+                stepCurrent: job.step_current ?? s.activeProgress?.stepCurrent ?? 2,
+                stepTotal: job.step_total ?? 6,
+                startedAt: jobStartedAt,
+              },
+            }));
+            return false;
+          }
+
+          if (job.status === 'done') {
+            const diary = useDiaryStore.getState();
+            const targetDate = job.entry_date || diary.selectedDate;
+            diary.setSelectedDate(targetDate);
+            await diary.fetchDay(targetDate);
+            pushNotice({
+              kind: 'done',
+              title: 'Добавлено',
+              detail: job.summary || 'Дневник обновлён',
+              entryDate: targetDate,
+            });
+            return true;
+          }
+
+          if (job.status === 'clarify') {
+            pushNotice({
+              kind: 'clarify',
+              title: 'Нужно уточнение',
+              detail: job.detail || 'Не удалось распознать продукты',
+              entryDate: job.entry_date,
+              draft: job.result,
+            });
+            return true;
+          }
+
+          pushNotice({
+            kind: 'error',
+            title: 'Ошибка обработки',
+            detail: job.detail || 'Не удалось обработать запись',
+          });
+          return true;
+        };
+
+        // 2a. Prefer real-time Server-Sent Events (instant progress updates, zero polling overhead)
+        try {
+          const tok = localStorage.getItem('caloricheck_token');
+          const sseResp = await fetch(`/api/ai/jobs/${started.job_id}/stream`, {
+            headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+          });
+          if (sseResp.ok && sseResp.body) {
+            const reader = sseResp.body.getReader();
+            const decoder = new TextDecoder();
+            let buf = '';
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += decoder.decode(value, { stream: true });
+              const chunks = buf.split('\n\n');
+              buf = chunks.pop() ?? '';
+              for (const chunk of chunks) {
+                const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+                if (!line) continue;
+                try {
+                  const job = JSON.parse(line.slice(6)) as JobPollResponse;
+                  if (await handleJobUpdate(job)) {
+                    reader.cancel().catch(() => {});
+                    return;
+                  }
+                } catch {
+                  // Ignore malformed SSE frame
+                }
+              }
+            }
+          }
+        } catch {
+          // Mobile network switch or background tab closed SSE — seamlessly fall back to polling below
+        }
+
+        // 2b. Fallback polling every 2s if SSE closed early
         let consecutiveErrors = 0;
         for (let attempt = 0; attempt < 90; attempt++) {
-          await sleep(2000);
           try {
             const job = await apiRequest<JobPollResponse>(`/api/ai/jobs/${started.job_id}`);
             consecutiveErrors = 0;
-
-            if (job.status === 'processing') {
-              set((s) => ({
-                activeProgress: {
-                  progress: Math.max(s.activeProgress?.progress ?? 8, job.progress ?? 12),
-                  nextCap: job.next_cap ?? Math.min(98, (job.progress ?? 12) + 12),
-                  stageLabel: job.stage_label || s.activeProgress?.stageLabel || 'Обрабатываю…',
-                  stepCurrent: job.step_current ?? s.activeProgress?.stepCurrent ?? 2,
-                  stepTotal: job.step_total ?? 6,
-                  startedAt: jobStartedAt,
-                },
-              }));
-              continue;
-            }
-
-            if (job.status === 'done') {
-              const diary = useDiaryStore.getState();
-              const targetDate = job.entry_date || diary.selectedDate;
-              diary.setSelectedDate(targetDate);
-              await diary.fetchDay(targetDate);
-              pushNotice({
-                kind: 'done',
-                title: 'Добавлено',
-                detail: job.summary || 'Дневник обновлён',
-                entryDate: targetDate,
-              });
-              return;
-            }
-
-            if (job.status === 'clarify') {
-              pushNotice({
-                kind: 'clarify',
-                title: 'Нужно уточнение',
-                detail: job.detail || 'Не удалось распознать продукты',
-                entryDate: job.entry_date,
-                draft: job.result,
-              });
-              return;
-            }
-
-            pushNotice({
-              kind: 'error',
-              title: 'Ошибка обработки',
-              detail: job.detail || 'Не удалось обработать запись',
-            });
-            return;
+            if (await handleJobUpdate(job)) return;
           } catch (pollErr) {
             consecutiveErrors++;
             if (consecutiveErrors >= 5) {
               throw pollErr;
             }
           }
+          await sleep(2000);
         }
 
         pushNotice({

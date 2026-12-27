@@ -1,11 +1,12 @@
 import asyncio
+import json
 import logging
 import os
 import time
 import uuid
 import httpx
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from app.agent import run_nutrition_agent
@@ -28,8 +29,49 @@ _diary_client = httpx.AsyncClient(
 _stt_semaphore = asyncio.Semaphore(2)
 _llm_semaphore = asyncio.Semaphore(3)
 
-# In-memory job store (TTL cleanup after 1 hour)
+# In-memory job cache (mirrored to Postgres `ai_jobs` via diary-service for restart survival)
 _jobs: dict[str, dict] = {}
+_job_events: dict[str, asyncio.Event] = {}
+
+
+def _notify_and_persist_job(job_id: str) -> None:
+    ev = _job_events.get(job_id)
+    if ev:
+        ev.set()
+    job = _jobs.get(job_id)
+    if not job:
+        return
+    payload = {k: v for k, v in job.items() if k != "created_ts"}
+
+    async def _push():
+        try:
+            await _diary_client.put(f"{DIARY_SERVICE_URL}/internal/jobs", json=payload, timeout=2.5)
+        except Exception:
+            pass
+
+    try:
+        asyncio.create_task(_push())
+    except RuntimeError:
+        pass
+
+
+async def _load_job_with_fallback(job_id: str, x_user_id: str) -> dict | None:
+    job = _jobs.get(job_id)
+    if job:
+        if not x_user_id or job.get("user_id") != x_user_id:
+            return None
+        return {k: v for k, v in job.items() if k not in ("user_id", "created_ts")}
+    # Restart survival: load persisted job from Postgres via diary-service
+    try:
+        r = await _diary_client.get(f"{DIARY_SERVICE_URL}/internal/jobs/{job_id}", timeout=3.0)
+        if r.status_code == 200:
+            rec = r.json()
+            if not x_user_id or rec.get("user_id") != x_user_id:
+                return None
+            return {k: v for k, v in rec.items() if k != "user_id"}
+    except Exception:
+        pass
+    return None
 
 
 class ParseTextRequest(BaseModel):
@@ -43,6 +85,7 @@ def _cleanup_old_jobs() -> None:
     stale = [jid for jid, j in _jobs.items() if j.get("created_ts", 0) < cutoff]
     for jid in stale:
         _jobs.pop(jid, None)
+        _job_events.pop(jid, None)
 
 
 def _build_summary(parsed: dict) -> str:
@@ -273,6 +316,7 @@ def _set_job_progress(
         step_current=step_current,
         step_total=step_total,
     )
+    _notify_and_persist_job(job_id)
 
 
 async def _run_voice_job(
@@ -315,6 +359,7 @@ async def _run_voice_job(
         if not transcript:
             msg = "Речь не распознана. Попробуй сказать чуть громче и ближе к микрофону."
             _jobs[job_id].update(status="clarify", detail=msg, progress=100)
+            _notify_and_persist_job(job_id)
             await trace.finish("clarify", result_summary={"detail": msg})
             await emit_log("warn", "Empty Whisper transcript", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
@@ -325,6 +370,7 @@ async def _run_voice_job(
         if not l1.get("is_valid", True):
             msg = l1.get("reason") or f"Не удалось понять запрос: «{transcript}»"
             _jobs[job_id].update(status="clarify", detail=msg, transcript=transcript, progress=100)
+            _notify_and_persist_job(job_id)
             await trace.finish("clarify", transcript=transcript, result_summary={"detail": msg})
             await emit_log("warn", f"Layer 1 rejected transcript: {msg}", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
@@ -375,6 +421,7 @@ async def _run_voice_job(
                 transcript=transcript,
                 result=result,
             )
+            _notify_and_persist_job(job_id)
             await trace.finish(
                 "done",
                 transcript=transcript,
@@ -393,16 +440,19 @@ async def _run_voice_job(
             detail = result.get("assistant_note") or f"Распознано: «{transcript}» — уточни продукты."
             _jobs[job_id].update(
                 status="clarify",
+                progress=100,
                 entry_date=result.get("entry_date"),
                 detail=detail,
                 transcript=transcript,
                 result=result,
             )
+            _notify_and_persist_job(job_id)
             await trace.finish("clarify", transcript=transcript, result_summary={"detail": detail})
             await emit_log("warn", f"Voice job needs clarification: {detail}", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
     except Exception as exc:
         logger.exception("Job %s failed", job_id)
-        _jobs[job_id].update(status="error", detail=f"Ошибка на сервере: {exc}")
+        _jobs[job_id].update(status="error", progress=100, detail=f"Ошибка на сервере: {exc}")
+        _notify_and_persist_job(job_id)
         await trace.finish("error", error_text=str(exc))
         await emit_log("error", f"Voice job failed: {exc}", path="/api/ai/parse-voice", status_code=500, user_id=user_id, trace_id=trace.trace_id)
 
@@ -502,6 +552,8 @@ async def parse_voice(
         "step_total": 6,
         "created_ts": time.time(),
     }
+    _job_events[job_id] = asyncio.Event()
+    _notify_and_persist_job(job_id)
 
     asyncio.create_task(_run_voice_job(job_id, data, ext, timezone, weight_kg, x_user_id, x_username))
     return JSONResponse(
@@ -523,7 +575,51 @@ async def get_job_status(
     job_id: str,
     x_user_id: str = Header(default="", alias="X-User-ID"),
 ):
-    job = _jobs.get(job_id)
-    if not job or not x_user_id or job.get("user_id") != x_user_id:
+    data = await _load_job_with_fallback(job_id, x_user_id)
+    if not data:
         raise HTTPException(status_code=404, detail="job not found")
-    return {k: v for k, v in job.items() if k not in ("user_id", "created_ts")}
+    return data
+
+
+@app.get("/api/ai/jobs/{job_id}/stream")
+async def stream_job_progress(
+    job_id: str,
+    x_user_id: str = Header(default="", alias="X-User-ID"),
+):
+    initial = await _load_job_with_fallback(job_id, x_user_id)
+    if not initial:
+        raise HTTPException(status_code=404, detail="job not found")
+
+    async def event_gen():
+        yield f"data: {json.dumps(initial, ensure_ascii=False)}\n\n"
+        if initial.get("status") != "processing":
+            return
+
+        ev = _job_events.get(job_id)
+        deadline = time.monotonic() + 180.0
+        while time.monotonic() < deadline:
+            if ev is not None:
+                ev.clear()
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+            else:
+                await asyncio.sleep(1.5)
+
+            snap = await _load_job_with_fallback(job_id, x_user_id)
+            if not snap:
+                return
+            yield f"data: {json.dumps(snap, ensure_ascii=False)}\n\n"
+            if snap.get("status") != "processing":
+                return
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

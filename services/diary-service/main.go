@@ -654,6 +654,9 @@ func main() {
 	if err := srv.ensureObservabilitySchema(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize observability schema: %v", err)
 	}
+	if err := srv.ensureArchitectureSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize architecture schema: %v", err)
+	}
 	if err := srv.ensureVAPIDKeys(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize VAPID keys: %v", err)
 	}
@@ -662,6 +665,7 @@ func main() {
 	}
 	srv.startEveningReminderLoop()
 	srv.startObservabilityRetentionLoop()
+	srv.startBatchLogWriter()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -691,11 +695,13 @@ func main() {
 	mux.HandleFunc("GET /api/admin/traces/{id}", srv.requireAdminAuth(srv.handleAdminGetTrace))
 	mux.HandleFunc("GET /api/admin/logs", srv.requireAdminAuth(srv.handleAdminListLogs))
 
-	// Internal Observability Ingest (Docker network only, not exposed via api-gateway)
+	// Internal Observability & Job Persistence (Docker network only, not exposed via api-gateway)
 	mux.HandleFunc("POST /internal/logs", srv.handleInternalIngestLog)
 	mux.HandleFunc("POST /internal/traces", srv.handleInternalCreateTrace)
 	mux.HandleFunc("POST /internal/traces/{id}/steps", srv.handleInternalAddTraceStep)
 	mux.HandleFunc("PATCH /internal/traces/{id}", srv.handleInternalFinishTrace)
+	mux.HandleFunc("PUT /internal/jobs", srv.handleInternalUpsertJob)
+	mux.HandleFunc("GET /internal/jobs/{id}", srv.handleInternalGetJob)
 
 	httpSrv := &http.Server{
 		Addr:              ":" + port,

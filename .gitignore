@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 pgdata/
 whisper-cache/
+
+# Database backups
+backups/

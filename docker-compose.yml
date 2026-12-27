@@ -34,6 +34,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   diary-service:
     build:
@@ -51,6 +56,11 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   ai-orchestrator:
     build:
@@ -75,6 +85,11 @@ services:
       - whisper-cache:/root/.cache/huggingface
     depends_on:
       - diary-service
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=3)\""]
+      interval: 20s
+      timeout: 5s
+      retries: 3
 
   api-gateway:
     build:
@@ -96,6 +111,11 @@ services:
       - diary-service
       - ai-orchestrator
       - frontend
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
 
   frontend:
     build:
@@ -125,6 +145,24 @@ services:
     command: tunnel --no-autoupdate run
     depends_on:
       - api-gateway
+
+  pg-backup:
+    image: postgres:16-alpine
+    container_name: caloricheck-pg-backup
+    restart: unless-stopped
+    environment:
+      PGHOST: postgres
+      PGUSER: ${POSTGRES_USER:-caloricheck}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-caloricheck_secret}
+      PGDATABASE: ${POSTGRES_DB:-caloricheck}
+      BACKUP_DIR: /backups
+    volumes:
+      - ./backups:/backups
+      - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
+    entrypoint: ["/bin/sh", "-c", "while true; do sh /usr/local/bin/backup_postgres.sh; sleep 86400; done"]
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   pgdata:
