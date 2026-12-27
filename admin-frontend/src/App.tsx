@@ -269,41 +269,54 @@ export function App() {
 
         {/* Tab Content */}
         {tab === 'traces' && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[#1c2333] bg-[#10141c] p-3">
-              <div className="relative flex-1 min-w-[220px]">
-                <Search className="h-3.5 w-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+          <div className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 rounded-xl border border-[#1d2536] bg-[#10141d] p-3.5">
+              <div className="relative flex-1">
+                <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
                   value={traceSearch}
                   onChange={(e) => setTraceSearch(e.target.value)}
-                  placeholder="Поиск по фразе пользователя, логину или Job ID..."
-                  className="w-full rounded-md border border-[#232c3f] bg-[#090b0f] pl-8 pr-3 py-1.5 text-xs text-slate-100 placeholder:text-slate-500 focus:border-emerald-500/60 focus:outline-none"
+                  placeholder="Поиск по тексту пользователя, логину или Job ID..."
+                  className="w-full rounded-lg border border-[#253047] bg-[#090b0f] pl-9 pr-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500/60 focus:outline-none"
                 />
               </div>
 
-              <select
-                value={traceStatus}
-                onChange={(e) => setTraceStatus(e.target.value)}
-                className="rounded-md border border-[#232c3f] bg-[#090b0f] px-2.5 py-1.5 text-xs text-slate-200 focus:border-emerald-500/60 focus:outline-none"
-              >
-                <option value="">Все статусы</option>
-                <option value="done">Готово</option>
-                <option value="processing">В работе</option>
-                <option value="clarify">Уточнение</option>
-                <option value="error">Ошибка</option>
-              </select>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { value: '', label: 'Все' },
+                    { value: 'done', label: 'Готово' },
+                    { value: 'processing', label: 'В работе' },
+                    { value: 'clarify', label: 'Уточнение' },
+                    { value: 'error', label: 'Ошибки' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.value || 'all'}
+                    type="button"
+                    onClick={() => setTraceStatus(opt.value)}
+                    className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors border ${
+                      traceStatus === opt.value
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-[#232d42] bg-[#0a0d14] text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {traces.length === 0 ? (
-              <div className="rounded-lg border border-[#1c2333] bg-[#10141c] p-10 text-center space-y-1">
-                <p className="text-sm font-medium text-slate-300">Трейсов пока нет</p>
-                <p className="text-xs text-slate-500">
-                  Надиктуй что-нибудь в CaloriCheck — каждый шаг LLM, Whisper и MCP-тулов появится здесь в реальном времени.
+              <div className="rounded-xl border border-[#1d2536] bg-[#10141d] p-12 text-center space-y-1.5">
+                <p className="text-sm font-semibold text-slate-200">Трейсов пока нет</p>
+                <p className="text-xs text-slate-400">
+                  Надиктуй что-нибудь в CaloriCheck — полный текст и каждый шаг LLM появятся здесь автоматически.
                 </p>
               </div>
             ) : (
-              <div className="space-y-2">
+              <div className="space-y-3">
                 {traces.map((t) => (
                   <TraceAccordionRow key={t.id} trace={t} />
                 ))}

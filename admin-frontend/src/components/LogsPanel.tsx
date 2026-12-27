@@ -108,7 +108,7 @@ export function LogsPanel({
                   <span className="rounded bg-[#1a2234] px-2 py-0.5 font-mono text-[11px] text-sky-300 shrink-0">
                     {entry.service}
                   </span>
-                  <span className="text-slate-200 font-mono truncate flex-1 min-w-[180px]">
+                  <span className="text-slate-100 font-mono break-words flex-1 min-w-[200px] leading-relaxed">
                     {entry.message}
                   </span>
                   <div className="flex items-center gap-3 shrink-0 font-mono text-[11px] tabular-nums">
