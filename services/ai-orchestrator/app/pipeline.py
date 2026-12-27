@@ -12,30 +12,19 @@ from app.telemetry import TraceRecorder
 
 logger = logging.getLogger("caloricheck.pipeline")
 
-LAYER1_PROMPT = """Ты — Слой 1 (быстрый корректор распознавания речи Whisper) в CaloriCheck.
-Исправь ошибки распознавания речи Whisper, удали слова-паразиты («ну», «короче», «смотри», «типа», «как его», «вроде бы всё») и приведи граммовки к числам.
-Типичные фонетические ошибки Whisper:
-- «курку» -> «курицу», «греча» -> «гречка», «приветки» -> «креветки», «полторы сотни» -> «150 г», «сотку» -> «100 г»
-- «там ям / том ям / там ямахши» -> «суп Том Ям», «рамён / рамён с винной» -> «рамен свиной», «листья в норе / листья норе» -> «листья нори»
-- «самрсбе / сам разби / саморезби / самерсби» -> «сидр Somersby», «рыбул / редбул» -> «энергетик Red Bull»
-- «пробу тылку» -> «про бутылку», «прот» -> «протеин»
-НЕ выдумывай продуктов, которых не было в речи, и НЕ теряй слова из названий блюд.
-
-Верни ТОЛЬКО валидный JSON:
-{
-  "is_valid": true,
-  "intent": "add | edit | delete | mixed | unclear",
-  "normalized_text": "Чёткий исправленный текст на русском",
-  "corrections": ["короткое пояснение правки"],
-  "reason": ""
-}
+LAYER1_PROMPT = """Ты — JSON-нормализатор речи Whisper для CaloriCheck.
+Исправь ошибки распознавания речи, убери слова-паразиты, приведи граммовки к числам.
+Фонетика Whisper: «курку»->«курицу», «греча»->«гречка», «приветки»->«креветки», «полторы сотни»->«150 г», «сотку»->«100 г», «там ям/том ям/там ямахши»->«суп Том Ям», «рамён/рамён с винной»->«рамен свиной», «листья в норе»->«листья нори», «самрсбе/сам разби/саморезби»->«сидр Somersby», «рыбул»->«энергетик Red Bull», «пробу тылку»->«про бутылку».
+НЕ добавляй лишних слов и пояснений. Выводи ТОЛЬКО валидный JSON:
+{"ok":true,"intent":"add|edit|delete|mixed|unclear","text":"исправленный текст"}
+Если это шум или не про еду/тренировки:
+{"ok":false,"intent":"unclear","text":""}
 """
 
-LAYER3_FIX_PROMPT = """Ты — Слой 3 (быстрый корректор аномалий JSON) в CaloriCheck.
-Авто-проверка нашла конкретные проблемы в JSON перед записью в БД.
-Исправь ТОЛЬКО указанные проблемы (например, переведи сырое английское название из USDA на русский или исправь нереалистичные КБЖУ).
-Названия брендов на латинице внутри русского названия («Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ.
-Верни ТОЛЬКО валидный JSON: {"approved": false, "issues": [...], "corrected": <исправленный объект>}.
+LAYER3_FIX_PROMPT = """Ты — JSON-корректор аномалий CaloriCheck.
+Исправь ТОЛЬКО перечисленные проблемы (переведи непереведённый английский из USDA на русский, исправь нереалистичные КБЖУ).
+Бренды на латинице внутри русского названия («Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ.
+Выводи ТОЛЬКО валидный JSON без пояснений: {"corrected":{...}}
 """
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{4,}")
@@ -108,29 +97,28 @@ async def validate_transcript_layer1(
             )
         return res
 
-    llm = _get_fast_llm(max_tokens=700, timeout=30)
+    llm = _get_fast_llm(max_tokens=320, timeout=25)
     try:
         resp = await llm.ainvoke(
             [
                 SystemMessage(content=LAYER1_PROMPT),
-                HumanMessage(content=f"Сырой текст от Whisper:\n{text}"),
+                HumanMessage(content=text),
                 _NO_THINK_PREFILL,
             ]
         )
         dur_ms = int((time.monotonic() - t0) * 1000)
         parsed = _extract_json(_content_to_str(resp.content))
 
-        is_valid = bool(parsed.get("is_valid", True))
-        normalized = str(parsed.get("normalized_text") or text).strip()
-        corrections = parsed.get("corrections") if isinstance(parsed.get("corrections"), list) else []
-        intent = str(parsed.get("intent") or "add")
-        reason = str(parsed.get("reason") or "")
+        is_valid = bool(parsed.get("ok", parsed.get("is_valid", True)))
+        normalized = str(parsed.get("text") or parsed.get("normalized_text") or (text if is_valid else "")).strip()
+        intent = str(parsed.get("intent") or ("add" if is_valid else "unclear"))
+        reason = "" if is_valid else "Запрос не содержит данных о еде или тренировках."
 
         out = {
             "is_valid": is_valid,
             "intent": intent,
             "normalized_text": normalized,
-            "corrections": corrections,
+            "corrections": [],
             "reason": reason,
         }
         if trace:
@@ -328,12 +316,11 @@ async def verify_final_response_layer3(
         )
     }
 
-    llm = _get_fast_llm(max_tokens=2048, timeout=30)
+    llm = _get_fast_llm(max_tokens=1800, timeout=30)
     try:
-        user_msg = (
-            f"Запрос пользователя: {normalized_text}\n"
-            f"Найденные проблемы: {json.dumps(math_flags, ensure_ascii=False)}\n"
-            f"JSON:\n{json.dumps(audit_payload, ensure_ascii=False)}"
+        user_msg = json.dumps(
+            {"q": normalized_text, "flags": math_flags, "data": audit_payload},
+            ensure_ascii=False,
         )
         resp = await llm.ainvoke(
             [
@@ -345,9 +332,9 @@ async def verify_final_response_layer3(
         dur_ms = int((time.monotonic() - t0) * 1000)
         verdict = _extract_json(_content_to_str(resp.content))
 
-        approved = bool(verdict.get("approved", False))
-        issues = verdict.get("issues") if isinstance(verdict.get("issues"), list) else math_flags
         corrected = verdict.get("corrected") if isinstance(verdict.get("corrected"), dict) else None
+        approved = corrected is None
+        issues = math_flags
 
         final_result = draft
         corrected_applied = False

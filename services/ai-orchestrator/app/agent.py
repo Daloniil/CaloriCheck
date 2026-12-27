@@ -82,7 +82,7 @@ def _content_to_str(content) -> str:
     return str(content or "")
 
 
-def _build_date_context(timezone: str) -> tuple[str, str]:
+def _build_date_context(timezone: str) -> tuple[str, dict]:
     try:
         tz = ZoneInfo(timezone)
     except Exception:
@@ -91,10 +91,7 @@ def _build_date_context(timezone: str) -> tuple[str, str]:
     today = now.strftime("%Y-%m-%d")
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     day_before = (now - timedelta(days=2)).strftime("%Y-%m-%d")
-    ctx = (
-        f"Дата ({timezone}): сегодня = {today}, вчера = {yesterday}, позавчера = {day_before}"
-    )
-    return today, ctx
+    return today, {"today": today, "yesterday": yesterday, "day_before": day_before}
 
 
 def _to_item_dict(raw: dict) -> dict:
@@ -287,7 +284,7 @@ async def run_nutrition_agent(
                 if force_fast_json:
                     used_fast_json = True
                     fast_msgs = list(state["messages"]) + [
-                        HumanMessage(content="Все данные собраны. Верни ТОЛЬКО компактный JSON (add/update/delete/workouts)."),
+                        HumanMessage(content="JSON"),
                         _NO_THINK_PREFILL,
                     ]
                     resp = await base_llm.ainvoke(fast_msgs)
@@ -297,7 +294,7 @@ async def run_nutrition_agent(
                 logger.warning("LLM turn #%d failed (%s); fast non-thinking recovery", llm_turn, exc)
                 used_fast_json = True
                 fallback_msgs = list(state["messages"]) + [
-                    HumanMessage(content="Сразу верни компактный валидный JSON (add/update/delete/workouts) без вызова инструментов."),
+                    HumanMessage(content="JSON"),
                     _NO_THINK_PREFILL,
                 ]
                 resp = await base_llm.ainvoke(fallback_msgs)
@@ -456,10 +453,9 @@ async def run_nutrition_agent(
         graph.add_edge("tools", "agent")
         app = graph.compile()
 
-        user_prompt = (
-            f"{date_ctx}\n"
-            f"Вес пользователя: {weight_kg} кг\n"
-            f"Запрос: {text}"
+        user_prompt = json.dumps(
+            {**date_ctx, "weight_kg": weight_kg, "q": text},
+            ensure_ascii=False,
         )
 
         result = await app.ainvoke(
