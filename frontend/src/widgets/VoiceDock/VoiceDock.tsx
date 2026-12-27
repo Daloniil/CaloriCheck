@@ -151,41 +151,83 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
               disabled={isRecording}
               onClick={() => void handleQuickStartTap()}
               aria-label={isRecording ? 'Идёт запись' : 'Нажать для начала записи'}
-              className="relative flex h-60 w-60 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
+              className="relative flex h-64 w-64 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default"
             >
-              {/* Soft ambient halo */}
+              {/* Soft dual-tone ambient aurora halo */}
               <div
-                className="absolute h-52 w-52 rounded-full blur-2xl transition-transform duration-100"
+                className="absolute h-56 w-56 rounded-full blur-3xl transition-transform duration-150 ease-out"
                 style={{
-                  transform: `scale(${isRecording ? haloScale : 1.15})`,
+                  transform: `scale(${isRecording ? haloScale : 1.12})`,
                   background:
-                    'radial-gradient(circle, rgba(34,229,139,0.32) 0%, rgba(56,189,248,0.12) 55%, transparent 75%)',
+                    'radial-gradient(circle at 40% 35%, rgba(34,229,139,0.38) 0%, rgba(56,189,248,0.22) 50%, transparent 76%)',
                 }}
               />
+
+              {/* Concentric soundwave ripples while speaking */}
+              {isRecording && (
+                <>
+                  <div
+                    className="absolute h-40 w-40 rounded-full border border-primary/35 animate-orb-ripple"
+                    style={{ opacity: 0.25 + audioLevel * 0.6 }}
+                  />
+                  <div
+                    className="absolute h-40 w-40 rounded-full border border-info/30 animate-orb-ripple-delayed"
+                    style={{ opacity: 0.2 + audioLevel * 0.5 }}
+                  />
+                </>
+              )}
 
               {/* Delicate reactive pulse ring */}
               <div
-                className={`absolute h-44 w-44 rounded-full border border-primary/25 transition-transform duration-100 ${!isRecording ? 'animate-orb-breathe' : ''}`}
+                className={`absolute h-44 w-44 rounded-full border border-primary/30 transition-transform duration-100 ease-out ${!isRecording ? 'animate-orb-breathe' : ''}`}
                 style={{
-                  transform: isRecording ? `scale(${1.06 + audioLevel * 0.3})` : undefined,
-                  opacity: isRecording ? 0.35 + audioLevel * 0.5 : 0.5,
+                  transform: isRecording ? `scale(${1.05 + audioLevel * 0.28})` : undefined,
+                  opacity: isRecording ? 0.35 + audioLevel * 0.55 : 0.55,
                 }}
               />
 
-              {/* Smooth organic orb core */}
+              {/* Living fluid organic orb core */}
               <div
-                className="relative h-36 w-36 rounded-full transition-transform duration-100 flex items-center justify-center"
-                style={{
-                  transform: `scale(${isRecording ? orbScale : 1})`,
-                  background:
-                    'radial-gradient(circle at 30% 25%, #d1fae5 0%, #34d399 35%, #059669 72%, #064e3b 100%)',
-                  boxShadow: `0 0 ${36 + audioLevel * 44}px rgba(52, 211, 153, ${0.32 + audioLevel * 0.35}), inset 0 2px 18px rgba(255,255,255,0.35)`,
-                }}
+                className="relative h-36 w-36 transition-transform duration-100 ease-out flex items-center justify-center"
+                style={{ transform: `scale(${isRecording ? orbScale : 1})` }}
               >
+                {/* Morphing liquid shell */}
+                <div
+                  className="absolute inset-0 overflow-hidden animate-orb-morph"
+                  style={{
+                    background:
+                      'radial-gradient(circle at 28% 24%, #ecfdf5 0%, #34d399 28%, #059669 64%, #042f2e 100%)',
+                    boxShadow: `0 0 ${38 + audioLevel * 52}px rgba(34, 229, 139, ${0.34 + audioLevel * 0.38}), 0 0 ${24 + audioLevel * 30}px rgba(56, 189, 248, ${0.18 + audioLevel * 0.25}), inset 0 2px 22px rgba(255,255,255,0.42)`,
+                  }}
+                >
+                  {/* Swirling internal aurora layer */}
+                  <div
+                    className="absolute -inset-6 animate-orb-aurora opacity-75 blur-md"
+                    style={{
+                      background:
+                        'conic-gradient(from 0deg, rgba(167,243,208,0.65), rgba(56,189,248,0.45), rgba(16,185,129,0.15), rgba(52,211,153,0.6), rgba(167,243,208,0.65))',
+                    }}
+                  />
+                  {/* Soft specular glass highlight */}
+                  <div className="absolute top-2.5 left-4 h-12 w-16 rounded-full bg-white/30 blur-md rotate-[-20deg]" />
+                </div>
+
+                {/* Live 5-bar reactive voice waveform inside orb */}
                 {isRecording ? (
-                  <div className="h-24 w-24 rounded-full bg-gradient-to-br from-white/25 to-transparent blur-[1px]" />
+                  <div className="relative z-10 flex items-center gap-1.5 h-10" aria-hidden="true">
+                    {[0.55, 0.9, 1.15, 0.85, 0.5].map((weight, idx) => {
+                      const barH = Math.max(8, Math.min(36, 10 + audioLevel * 32 * weight));
+                      return (
+                        <span
+                          key={idx}
+                          className="w-1.5 rounded-full bg-emerald-950/75 transition-[height] duration-75 ease-out"
+                          style={{ height: `${barH}px` }}
+                        />
+                      );
+                    })}
+                  </div>
                 ) : (
-                  <Mic className="h-10 w-10 text-emerald-950" />
+                  <Mic className="relative z-10 h-10 w-10 text-emerald-950" />
                 )}
               </div>
             </button>

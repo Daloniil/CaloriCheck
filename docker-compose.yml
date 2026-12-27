@@ -44,7 +44,7 @@ services:
     environment:
       PORT: 8082
       DATABASE_URL: ${DATABASE_URL:-postgres://caloricheck:caloricheck_secret@postgres:5432/caloricheck?sslmode=disable}
-      APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-26-r1}
+      APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-27-r1}
     depends_on:
       postgres:
         condition: service_healthy

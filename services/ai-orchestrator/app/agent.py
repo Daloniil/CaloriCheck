@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Annotated, TypedDict
+from typing import Annotated, Callable, TypedDict
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -143,6 +143,7 @@ async def run_nutrition_agent(
     weight_kg: float = 75.0,
     user_id: str = "",
     trace: TraceRecorder | None = None,
+    on_progress: Callable[[int, str], None] | None = None,
 ) -> dict:
     llm_base_url = os.getenv("LLM_BASE_URL", "http://host.docker.internal:1234/v1")
     llm_api_key = os.getenv("LLM_API_KEY", "lm-studio")
@@ -189,10 +190,15 @@ async def run_nutrition_agent(
         ).bind_tools(tools)
 
         llm_turn = 0
+        food_lookups = 0
 
         async def agent_node(state: AgentState):
             nonlocal llm_turn
             llm_turn += 1
+            if on_progress:
+                pct = min(74, 44 + (llm_turn - 1) * 8)
+                lbl = "Анализирую запрос…" if llm_turn == 1 else "Обрабатываю данные…"
+                on_progress(pct, lbl)
             t0 = time.monotonic()
             resp = await llm.ainvoke(state["messages"])
             dur_ms = int((time.monotonic() - t0) * 1000)
@@ -227,6 +233,19 @@ async def run_nutrition_agent(
                 name = tc.get("name", "unknown")
                 args = tc.get("args", {})
                 tc_id = tc.get("id", "")
+                if on_progress:
+                    if name in ("resolve_relative_date", "get_current_datetime"):
+                        on_progress(46, "Определяю дату…")
+                    elif name == "get_diary_day":
+                        on_progress(50, "Читаю записи дня…")
+                    elif name == "search_food_nutrition":
+                        nonlocal food_lookups
+                        food_lookups += 1
+                        on_progress(min(68, 52 + food_lookups * 5), "Ищу калорийность…")
+                    elif name == "calculate_portion":
+                        on_progress(72, "Считаю порции и БЖУ…")
+                    elif name == "estimate_workout_calories":
+                        on_progress(66, "Считаю тренировку…")
                 tool = tools_by_name.get(name)
                 t0 = time.monotonic()
                 if not tool:
@@ -310,6 +329,8 @@ async def run_nutrition_agent(
 
         try:
             parsed = _extract_json(final_content)
+            if on_progress:
+                on_progress(78, "Формирую запись…")
             if trace:
                 await trace.add_step(
                     "llm_parse",

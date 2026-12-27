@@ -230,6 +230,28 @@ async def _apply_to_diary_and_notify(
     return parsed
 
 
+def _set_job_progress(
+    job_id: str,
+    progress: int,
+    stage_label: str,
+    step_current: int,
+    step_total: int = 6,
+    next_cap: int | None = None,
+) -> None:
+    job = _jobs.get(job_id)
+    if not job:
+        return
+    prev = int(job.get("progress") or 0)
+    clamped = max(prev, min(100, int(progress)))
+    job.update(
+        progress=clamped,
+        next_cap=next_cap if next_cap is not None else min(99, clamped + 8),
+        stage_label=stage_label,
+        step_current=step_current,
+        step_total=step_total,
+    )
+
+
 async def _run_voice_job(
     job_id: str,
     audio_bytes: bytes,
@@ -249,6 +271,7 @@ async def _run_voice_job(
 
     try:
         logger.info("Job %s started (user=%s, bytes=%d, ext=%s)", job_id, user_id, len(audio_bytes), ext)
+        _set_job_progress(job_id, 14, "Распознаю речь…", 2, 6, next_cap=24)
         t_stt = time.monotonic()
         transcript = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes, ext)
         stt_ms = int((time.monotonic() - t_stt) * 1000)
@@ -267,16 +290,17 @@ async def _run_voice_job(
 
         if not transcript:
             msg = "Речь не распознана. Попробуй сказать чуть громче и ближе к микрофону."
-            _jobs[job_id].update(status="clarify", detail=msg)
+            _jobs[job_id].update(status="clarify", detail=msg, progress=100)
             await trace.finish("clarify", result_summary={"detail": msg})
             await emit_log("warn", "Empty Whisper transcript", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
 
         # Layer 1: Validate & normalize Whisper transcript
+        _set_job_progress(job_id, 26, "Уточняю текст…", 3, 6, next_cap=40)
         l1 = await validate_transcript_layer1(transcript, trace=trace)
         if not l1.get("is_valid", True):
             msg = l1.get("reason") or f"Не удалось понять запрос: «{transcript}»"
-            _jobs[job_id].update(status="clarify", detail=msg, transcript=transcript)
+            _jobs[job_id].update(status="clarify", detail=msg, transcript=transcript, progress=100)
             await trace.finish("clarify", transcript=transcript, result_summary={"detail": msg})
             await emit_log("warn", f"Layer 1 rejected transcript: {msg}", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
@@ -286,15 +310,18 @@ async def _run_voice_job(
             await trace.update_transcript(normalized_text)
 
         # Layer 2: Main LangGraph + MCP nutrition/workout agent
+        _set_job_progress(job_id, 42, "Ищу продукты и КБЖУ…", 4, 6, next_cap=78)
         draft = await run_nutrition_agent(
             text=normalized_text,
             timezone=timezone,
             weight_kg=weight_kg,
             user_id=user_id,
             trace=trace,
+            on_progress=lambda pct, lbl: _set_job_progress(job_id, pct, lbl, 4, 6, next_cap=79),
         )
 
         # Layer 3: Final verification & auto-correction before persistence
+        _set_job_progress(job_id, 81, "Проверяю расчёты…", 5, 6, next_cap=93)
         parsed = await verify_final_response_layer3(
             normalized_text=normalized_text,
             raw_transcript=transcript,
@@ -302,6 +329,7 @@ async def _run_voice_job(
             trace=trace,
         )
 
+        _set_job_progress(job_id, 95, "Сохраняю в дневник…", 6, 6, next_cap=99)
         result = await _apply_to_diary_and_notify(parsed, user_id, trace=trace)
         logger.info(
             "Job %s finished: applied=%s summary=%r",
@@ -313,6 +341,10 @@ async def _run_voice_job(
         if result.get("applied"):
             _jobs[job_id].update(
                 status="done",
+                progress=100,
+                stage_label="Готово",
+                step_current=6,
+                step_total=6,
                 entry_date=result.get("entry_date"),
                 summary=result.get("summary") or "Дневник обновлён",
                 transcript=transcript,
@@ -438,11 +470,27 @@ async def parse_voice(
         "job_id": job_id,
         "user_id": x_user_id,
         "status": "processing",
+        "progress": 8,
+        "next_cap": 16,
+        "stage_label": "Загружаю аудио…",
+        "step_current": 1,
+        "step_total": 6,
         "created_ts": time.time(),
     }
 
     asyncio.create_task(_run_voice_job(job_id, data, ext, timezone, weight_kg, x_user_id, x_username))
-    return JSONResponse(status_code=202, content={"job_id": job_id, "status": "processing"})
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job_id,
+            "status": "processing",
+            "progress": 8,
+            "next_cap": 16,
+            "stage_label": "Загружаю аудио…",
+            "step_current": 1,
+            "step_total": 6,
+        },
+    )
 
 
 @app.get("/api/ai/jobs/{job_id}")

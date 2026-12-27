@@ -13,14 +13,33 @@ export interface NotificationItem {
   draft?: AIParsedDraft;
 }
 
+export interface ActiveJobProgress {
+  progress: number;
+  nextCap: number;
+  stageLabel: string;
+  stepCurrent: number;
+  stepTotal: number;
+  startedAt: number;
+}
+
 interface JobStartResponse {
   job_id: string;
   status: 'processing';
+  progress?: number;
+  next_cap?: number;
+  stage_label?: string;
+  step_current?: number;
+  step_total?: number;
 }
 
 interface JobPollResponse {
   job_id: string;
   status: 'processing' | 'done' | 'clarify' | 'error';
+  progress?: number;
+  next_cap?: number;
+  stage_label?: string;
+  step_current?: number;
+  step_total?: number;
   entry_date?: string;
   summary?: string;
   detail?: string;
@@ -30,6 +49,7 @@ interface JobPollResponse {
 
 interface VoiceQueueState {
   pendingCount: number;
+  activeProgress: ActiveJobProgress | null;
   activeToast: NotificationItem | null;
   notifications: NotificationItem[];
   submitVoiceBlob: (blob: Blob, timezone: string, weightKg: number) => void;
@@ -67,6 +87,7 @@ let autoDismissTimer: number | null = null;
 
 export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
   pendingCount: 0,
+  activeProgress: null,
   activeToast: null,
   notifications: loadNotifications(),
 
@@ -97,7 +118,19 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
       autoDismissTimer = null;
     }
 
-    set((s) => ({ pendingCount: s.pendingCount + 1, activeToast: null }));
+    const jobStartedAt = Date.now();
+    set((s) => ({
+      pendingCount: s.pendingCount + 1,
+      activeToast: null,
+      activeProgress: {
+        progress: 5,
+        nextCap: 14,
+        stageLabel: 'Отправляю аудио…',
+        stepCurrent: 1,
+        stepTotal: 6,
+        startedAt: jobStartedAt,
+      },
+    }));
 
     void (async () => {
       const pushNotice = (item: Omit<NotificationItem, 'id' | 'createdAt' | 'read'>) => {
@@ -130,6 +163,17 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
           body: form,
         });
 
+        set((s) => ({
+          activeProgress: {
+            progress: Math.max(s.activeProgress?.progress ?? 5, started.progress ?? 10),
+            nextCap: started.next_cap ?? 20,
+            stageLabel: started.stage_label || 'Распознаю речь…',
+            stepCurrent: started.step_current ?? 1,
+            stepTotal: started.step_total ?? 6,
+            startedAt: jobStartedAt,
+          },
+        }));
+
         // 2. Poll lightweight job status every 2s (up to 3 minutes, tolerating brief network blips)
         let consecutiveErrors = 0;
         for (let attempt = 0; attempt < 90; attempt++) {
@@ -138,7 +182,19 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
             const job = await apiRequest<JobPollResponse>(`/api/ai/jobs/${started.job_id}`);
             consecutiveErrors = 0;
 
-            if (job.status === 'processing') continue;
+            if (job.status === 'processing') {
+              set((s) => ({
+                activeProgress: {
+                  progress: Math.max(s.activeProgress?.progress ?? 8, job.progress ?? 12),
+                  nextCap: job.next_cap ?? Math.min(98, (job.progress ?? 12) + 12),
+                  stageLabel: job.stage_label || s.activeProgress?.stageLabel || 'Обрабатываю…',
+                  stepCurrent: job.step_current ?? s.activeProgress?.stepCurrent ?? 2,
+                  stepTotal: job.step_total ?? 6,
+                  startedAt: jobStartedAt,
+                },
+              }));
+              continue;
+            }
 
             if (job.status === 'done') {
               const diary = useDiaryStore.getState();
@@ -191,7 +247,13 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set) => ({
           detail: err instanceof Error ? err.message : 'Нет связи с сервером',
         });
       } finally {
-        set((s) => ({ pendingCount: Math.max(0, s.pendingCount - 1) }));
+        set((s) => {
+          const nextPending = Math.max(0, s.pendingCount - 1);
+          return {
+            pendingCount: nextPending,
+            activeProgress: nextPending === 0 ? null : s.activeProgress,
+          };
+        });
       }
     })();
   },
