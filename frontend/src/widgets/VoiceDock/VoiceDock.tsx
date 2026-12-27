@@ -29,10 +29,20 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
   } = useVoiceCapture();
   const submitVoiceBlob = useVoiceQueueStore((s) => s.submitVoiceBlob);
   const [quickReady, setQuickReady] = useState(false);
+  const [closingMode, setClosingMode] = useState<'none' | 'done' | 'cancel'>('none');
   const quickTriggeredRef = useRef(false);
+  const closeTimerRef = useRef<number | null>(null);
 
   const isRecording = status === 'recording';
-  const showOverlay = isRecording || quickReady;
+  const showOverlay = isRecording || quickReady || closingMode !== 'none';
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+      }
+    };
+  }, []);
 
   // Instant lock-screen / iOS Shortcuts launch via /?voice=1 or /#voice
   useEffect(() => {
@@ -56,14 +66,23 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
     })();
   }, []);
 
+  const handleCancel = () => {
+    if (closingMode !== 'none') return;
+    setClosingMode('cancel');
+    setQuickReady(false);
+    cancelRecording();
+    closeTimerRef.current = window.setTimeout(() => {
+      setClosingMode('none');
+    }, 220);
+  };
+
   useEffect(() => {
     if (!showOverlay) return;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setQuickReady(false);
-        cancelRecording();
+        handleCancel();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -71,7 +90,7 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
       document.body.style.overflow = prevOverflow;
       window.removeEventListener('keydown', onKey);
     };
-  }, [showOverlay, cancelRecording]);
+  }, [showOverlay]);
 
   const handleQuickStartTap = async () => {
     const started = await startRecording(false);
@@ -81,12 +100,17 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
   };
 
   const handleFinish = async () => {
+    if (closingMode !== 'none') return;
+    setClosingMode('done');
     setQuickReady(false);
     void requestNotificationPermission();
     const blob = await stopRecording();
     if (blob && blob.size > 0) {
       submitVoiceBlob(blob, timezone, weightKg);
     }
+    closeTimerRef.current = window.setTimeout(() => {
+      setClosingMode('none');
+    }, 340);
   };
 
   const orbScale = 1 + audioLevel * 0.22;
@@ -128,24 +152,38 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
         </div>
       </div>
 
-      {/* Calm, Organic Conversational Voice Orb Overlay — closes immediately on Done */}
+      {/* Calm, Organic Conversational Voice Orb Overlay — smooth glide-out transition on Done */}
       {showOverlay && (
         <div
           role="dialog"
           aria-modal="true"
           aria-label="Голосовая запись"
-          className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-background/95 backdrop-blur-2xl px-6 py-10"
+          className={`fixed inset-0 z-50 flex flex-col items-center justify-between bg-background/95 backdrop-blur-2xl px-6 py-10 transition-all ease-out ${
+            closingMode === 'done'
+              ? 'duration-300 opacity-0 pointer-events-none'
+              : closingMode === 'cancel'
+                ? 'duration-200 opacity-0 scale-[0.97] pointer-events-none'
+                : 'animate-overlay-enter'
+          }`}
         >
           <div className="w-full max-w-md flex items-center justify-between">
             <span className="text-xs font-medium tracking-wide text-muted-foreground">
-              {isRecording ? 'Голосовая запись' : 'Быстрый запуск'}
+              {closingMode === 'done'
+                ? 'Отправлено в обработку'
+                : isRecording
+                  ? 'Голосовая запись'
+                  : 'Быстрый запуск'}
             </span>
             <span className="font-mono text-xs tabular-nums text-primary">
-              {isRecording ? formatTimer(elapsedSec) : 'Готов'}
+              {closingMode === 'done' ? '✓' : isRecording ? formatTimer(elapsedSec) : 'Готов'}
             </span>
           </div>
 
-          <div className="flex flex-col items-center gap-10">
+          <div
+            className={`flex flex-col items-center gap-10 transition-all duration-300 ease-out ${
+              closingMode === 'done' ? '-translate-y-16 scale-75 opacity-0' : 'translate-y-0 scale-100 opacity-100'
+            }`}
+          >
             <button
               type="button"
               disabled={isRecording}
@@ -213,7 +251,9 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
                 </div>
 
                 {/* Live 5-bar reactive voice waveform inside orb */}
-                {isRecording ? (
+                {closingMode === 'done' ? (
+                  <Check className="relative z-10 h-11 w-11 text-emerald-950 stroke-[2.5]" />
+                ) : isRecording ? (
                   <div className="relative z-10 flex items-center gap-1.5 h-10" aria-hidden="true">
                     {[0.55, 0.9, 1.15, 0.85, 0.5].map((weight, idx) => {
                       const barH = Math.max(8, Math.min(36, 10 + audioLevel * 32 * weight));
@@ -249,21 +289,22 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
             </div>
           </div>
 
-          <div className="w-full max-w-xs flex items-center justify-center gap-3 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+          <div
+            className={`w-full max-w-xs flex items-center justify-center gap-3 pb-[max(0.5rem,env(safe-area-inset-bottom))] transition-all duration-200 ${
+              closingMode !== 'none' ? 'opacity-0 translate-y-4' : 'opacity-100 translate-y-0'
+            }`}
+          >
             <Button
               type="button"
               variant="secondary"
               size="lg"
               className="h-14 w-14 rounded-full p-0"
               aria-label="Отменить запись"
-              onClick={() => {
-                setQuickReady(false);
-                cancelRecording();
-              }}
+              onClick={handleCancel}
             >
               <X className="h-5 w-5" />
             </Button>
-            {isRecording ? (
+            {isRecording || closingMode === 'done' ? (
               <Button
                 type="button"
                 size="lg"

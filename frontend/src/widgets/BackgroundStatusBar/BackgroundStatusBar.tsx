@@ -61,7 +61,7 @@ export function BackgroundStatusBar({ onOpenNotifications }: BackgroundStatusBar
           <div
             role="status"
             aria-live="polite"
-            className="pointer-events-auto w-full rounded-2xl border border-primary/35 bg-card/95 backdrop-blur-xl px-3.5 py-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] space-y-2"
+            className="animate-pill-enter pointer-events-auto w-full rounded-2xl border border-primary/35 bg-card/95 backdrop-blur-xl px-3.5 py-2.5 shadow-[0_12px_36px_rgba(0,0,0,0.45)] space-y-2"
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
@@ -112,7 +112,7 @@ export function BackgroundStatusBar({ onOpenNotifications }: BackgroundStatusBar
             }}
             role="status"
             aria-live="polite"
-            className={`pointer-events-auto w-full flex items-center gap-2 rounded-full border backdrop-blur-md px-3 py-1.5 shadow-xl text-left transition-transform active:scale-95 ${
+            className={`animate-pill-enter pointer-events-auto w-full flex items-center gap-2 rounded-full border backdrop-blur-md px-3 py-1.5 shadow-xl text-left transition-transform active:scale-95 ${
               activeToast.kind === 'done'
                 ? 'border-primary/40 bg-card/95'
                 : activeToast.kind === 'clarify'
