@@ -11,6 +11,8 @@ import {
   FileJson,
   Loader2,
   Mic,
+  ShieldCheck,
+  Sparkles,
   Wrench,
   AudioLines,
 } from 'lucide-react';
@@ -26,9 +28,11 @@ const STEP_META: Record<
 > = {
   audio_received: { label: 'AUDIO', color: 'text-sky-400', bg: 'bg-sky-500/15 border-sky-500/30', icon: Mic },
   stt_whisper: { label: 'STT', color: 'text-indigo-400', bg: 'bg-indigo-500/15 border-indigo-500/30', icon: AudioLines },
-  llm_call: { label: 'LLM', color: 'text-emerald-400', bg: 'bg-emerald-500/15 border-emerald-500/30', icon: Bot },
-  tool_call: { label: 'MCP TOOL', color: 'text-amber-400', bg: 'bg-amber-500/15 border-amber-500/30', icon: Wrench },
+  transcript_validate: { label: 'LAYER 1 · VALIDATE', color: 'text-teal-300', bg: 'bg-teal-500/15 border-teal-500/35', icon: Sparkles },
+  llm_call: { label: 'LAYER 2 · LLM', color: 'text-emerald-400', bg: 'bg-emerald-500/15 border-emerald-500/30', icon: Bot },
+  tool_call: { label: 'LAYER 2 · MCP', color: 'text-amber-400', bg: 'bg-amber-500/15 border-amber-500/30', icon: Wrench },
   llm_parse: { label: 'JSON', color: 'text-cyan-400', bg: 'bg-cyan-500/15 border-cyan-500/30', icon: FileJson },
+  final_verify: { label: 'LAYER 3 · VERIFY', color: 'text-fuchsia-300', bg: 'bg-fuchsia-500/15 border-fuchsia-500/35', icon: ShieldCheck },
   diary_apply: { label: 'DIARY DB', color: 'text-emerald-300', bg: 'bg-emerald-500/15 border-emerald-500/30', icon: Database },
   web_push: { label: 'PUSH', color: 'text-violet-400', bg: 'bg-violet-500/15 border-violet-500/30', icon: Bell },
 };
@@ -106,7 +110,12 @@ function JsonBlock({ title, data }: { title: string; data: unknown }) {
 }
 
 function StepRow({ step, totalMs }: { step: LLMTraceStep; totalMs: number }) {
-  const [expanded, setExpanded] = useState(step.step_type === 'tool_call' || step.status === 'error');
+  const [expanded, setExpanded] = useState(
+    step.step_type === 'transcript_validate' ||
+      step.step_type === 'final_verify' ||
+      step.step_type === 'tool_call' ||
+      step.status === 'error',
+  );
   const meta = STEP_META[step.step_type] ?? {
     label: step.step_type.toUpperCase(),
     color: 'text-slate-300',

@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.agent import run_nutrition_agent
+from app.pipeline import validate_transcript_layer1, verify_final_response_layer3
 from app.stt import transcribe_audio_bytes
 from app.telemetry import TraceRecorder, emit_log
 
@@ -271,13 +272,36 @@ async def _run_voice_job(
             await emit_log("warn", "Empty Whisper transcript", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
             return
 
-        parsed = await run_nutrition_agent(
-            text=transcript,
+        # Layer 1: Validate & normalize Whisper transcript
+        l1 = await validate_transcript_layer1(transcript, trace=trace)
+        if not l1.get("is_valid", True):
+            msg = l1.get("reason") or f"Не удалось понять запрос: «{transcript}»"
+            _jobs[job_id].update(status="clarify", detail=msg, transcript=transcript)
+            await trace.finish("clarify", transcript=transcript, result_summary={"detail": msg})
+            await emit_log("warn", f"Layer 1 rejected transcript: {msg}", path="/api/ai/parse-voice", user_id=user_id, trace_id=trace.trace_id)
+            return
+
+        normalized_text = l1.get("normalized_text") or transcript
+        if normalized_text != transcript:
+            await trace.update_transcript(normalized_text)
+
+        # Layer 2: Main LangGraph + MCP nutrition/workout agent
+        draft = await run_nutrition_agent(
+            text=normalized_text,
             timezone=timezone,
             weight_kg=weight_kg,
             user_id=user_id,
             trace=trace,
         )
+
+        # Layer 3: Final verification & auto-correction before persistence
+        parsed = await verify_final_response_layer3(
+            normalized_text=normalized_text,
+            raw_transcript=transcript,
+            draft=draft,
+            trace=trace,
+        )
+
         result = await _apply_to_diary_and_notify(parsed, user_id, trace=trace)
         logger.info(
             "Job %s finished: applied=%s summary=%r",
@@ -354,17 +378,34 @@ async def parse_text(
     )
     await trace.start()
     try:
-        parsed = await run_nutrition_agent(
-            text=req.text.strip(),
+        raw_text = req.text.strip()
+        l1 = await validate_transcript_layer1(raw_text, trace=trace)
+        if not l1.get("is_valid", True):
+            msg = l1.get("reason") or "Запрос не содержит данных о еде или тренировках."
+            await trace.finish("clarify", transcript=raw_text, result_summary={"detail": msg})
+            return {"applied": False, "transcript": raw_text, "assistant_note": msg}
+
+        normalized_text = l1.get("normalized_text") or raw_text
+        if normalized_text != raw_text:
+            await trace.update_transcript(normalized_text)
+
+        draft = await run_nutrition_agent(
+            text=normalized_text,
             timezone=req.timezone,
             weight_kg=req.weight_kg,
             user_id=x_user_id,
             trace=trace,
         )
+        parsed = await verify_final_response_layer3(
+            normalized_text=normalized_text,
+            raw_transcript=raw_text,
+            draft=draft,
+            trace=trace,
+        )
         res = await _apply_to_diary_and_notify(parsed, x_user_id, trace=trace)
         await trace.finish(
             "done" if res.get("applied") else "clarify",
-            transcript=req.text.strip(),
+            transcript=normalized_text,
             result_summary={"entry_date": res.get("entry_date"), "summary": res.get("summary")},
         )
         return res
