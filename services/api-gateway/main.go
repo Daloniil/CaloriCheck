@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/subtle"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -165,6 +166,112 @@ func requireJWT(secret []byte, next http.Handler) http.Handler {
 	})
 }
 
+func requireAdminJWT(secret []byte, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-User-ID")
+		r.Header.Del("X-Username")
+
+		authHeader := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "missing admin token"})
+			return
+		}
+		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+			return secret, nil
+		})
+		if err != nil || !token.Valid {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid or expired admin token"})
+			return
+		}
+		claims, ok := token.Claims.(jwt.MapClaims)
+		if !ok {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		role, _ := claims["role"].(string)
+		if role != "admin" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "admin access required"})
+			return
+		}
+		sub, _ := claims["sub"].(string)
+		username, _ := claims["username"].(string)
+		r.Header.Set("X-User-ID", sub)
+		r.Header.Set("X-Username", username)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func handleAdminLogin(secret []byte, adminUser, adminPass string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if adminPass == "" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "admin account is not configured"})
+			return
+		}
+		var req struct {
+			Username string `json:"username"`
+			Password string `json:"password"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid JSON body"})
+			return
+		}
+		uOk := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Username)), []byte(adminUser)) == 1
+		pOk := subtle.ConstantTimeCompare([]byte(req.Password), []byte(adminPass)) == 1
+		if !uOk || !pOk {
+			emitLogAsync(logPayload{
+				Service:    "api-gateway",
+				Level:      "warn",
+				Message:    "failed admin login attempt",
+				Method:     "POST",
+				Path:       "/api/admin/login",
+				StatusCode: http.StatusUnauthorized,
+			})
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Неверный логин или пароль администратора"})
+			return
+		}
+
+		now := time.Now()
+		tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+			"sub":      "admin",
+			"username": adminUser,
+			"role":     "admin",
+			"iat":      now.Unix(),
+			"exp":      now.Add(7 * 24 * time.Hour).Unix(),
+		})
+		signed, err := tok.SignedString(secret)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "failed to sign admin token"})
+			return
+		}
+		emitLogAsync(logPayload{
+			Service:    "api-gateway",
+			Level:      "info",
+			Message:    "admin logged in: " + adminUser,
+			Method:     "POST",
+			Path:       "/api/admin/login",
+			StatusCode: http.StatusOK,
+		})
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": signed,
+			"username":     adminUser,
+			"role":         "admin",
+		})
+	}
+}
+
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -175,6 +282,8 @@ func envOr(key, fallback string) string {
 func main() {
 	port := envOr("PORT", "8080")
 	jwtSecret := []byte(envOr("JWT_SECRET", "dev-secret-change-me"))
+	adminUser := envOr("ADMIN_USERNAME", "admin")
+	adminPass := os.Getenv("ADMIN_PASSWORD")
 	diaryURL := envOr("DIARY_SERVICE_URL", "http://diary-service:8082")
 
 	startLogShipper(diaryURL)
@@ -200,7 +309,8 @@ func main() {
 	mux.Handle("/api/profile/", requireJWT(jwtSecret, authProxy))
 	mux.Handle("/api/diary/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/foods/", requireJWT(jwtSecret, diaryProxy))
-	mux.Handle("/api/admin/", requireJWT(jwtSecret, diaryProxy))
+	mux.HandleFunc("POST /api/admin/login", handleAdminLogin(jwtSecret, adminUser, adminPass))
+	mux.Handle("/api/admin/", requireAdminJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/ai/", requireJWT(jwtSecret, aiProxy))
 
 	// Separate Admin Observability React SPA at /admin/

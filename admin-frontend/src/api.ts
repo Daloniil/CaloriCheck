@@ -67,7 +67,7 @@ export interface ServiceLogEntry {
 const TOKEN_KEY = 'caloricheck_admin_token';
 
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY) || localStorage.getItem('caloricheck_token');
+  return localStorage.getItem(TOKEN_KEY);
 }
 
 export function setToken(token: string | null) {
@@ -87,7 +87,7 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   }
 
   const res = await fetch(path, { ...init, headers });
-  if (res.status === 401) {
+  if (res.status === 401 || res.status === 403) {
     setToken(null);
     throw new Error('UNAUTHORIZED');
   }

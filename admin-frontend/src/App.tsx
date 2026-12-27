@@ -33,7 +33,7 @@ function LoginView({ onSuccess }: { onSuccess: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      const res = await fetch('/api/auth/login', {
+      const res = await fetch('/api/admin/login', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username, password }),
@@ -75,7 +75,7 @@ function LoginView({ onSuccess }: { onSuccess: () => void }) {
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="Ваш логин CaloriCheck"
+              placeholder="Логин администратора"
               className="w-full rounded-md border border-[#232c3f] bg-[#090b0f] px-3 py-2 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
             />
           </div>
