@@ -20,6 +20,14 @@ LLM_MODEL = os.getenv("LLM_MODEL", "qwen3.5-35b-a3b")
 
 app = FastAPI(title="CaloriCheck AI Orchestrator")
 
+# Shared keep-alive HTTP client for diary-service RPCs + concurrency guards for local CPU/GPU
+_diary_client = httpx.AsyncClient(
+    timeout=10.0,
+    limits=httpx.Limits(max_connections=100, max_keepalive_connections=30, keepalive_expiry=60.0),
+)
+_stt_semaphore = asyncio.Semaphore(2)
+_llm_semaphore = asyncio.Semaphore(3)
+
 # In-memory job store (TTL cleanup after 1 hour)
 _jobs: dict[str, dict] = {}
 
@@ -77,162 +85,170 @@ async def _apply_to_diary_and_notify(
     transcript = parsed.get("transcript", "")
     t_apply = time.monotonic()
 
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        for meal in parsed.get("meals", []):
-            items = meal.get("items") or []
-            if not items:
+    client = _diary_client
+    tasks = []
+
+    async def _do_create_meal(meal: dict):
+        r = await client.post(
+            f"{DIARY_SERVICE_URL}/api/diary/meals",
+            headers=headers,
+            json={
+                "entry_date": entry_date,
+                "meal_type": meal.get("meal_type") or "meal",
+                "title": meal.get("title") or "",
+                "items": meal.get("items") or [],
+                "raw_transcript": transcript,
+            },
+        )
+        ok = r.status_code in (200, 201)
+        if not ok:
+            logger.error("Failed to create meal: %s %s", r.status_code, r.text)
+        return ok, {"action": "create_meal", "title": meal.get("title"), "status": r.status_code}
+
+    async def _do_create_workout(wk: dict):
+        r = await client.post(
+            f"{DIARY_SERVICE_URL}/api/diary/workouts",
+            headers=headers,
+            json={
+                "entry_date": entry_date,
+                "title": wk.get("title") or "Тренировка",
+                "category": wk.get("category") or "general",
+                "duration_min": int(wk.get("duration_min") or 30),
+                "burned_kcal": float(wk.get("burned_kcal") or 0),
+                "metadata": wk.get("metadata") or {},
+                "raw_transcript": transcript,
+            },
+        )
+        ok = r.status_code in (200, 201)
+        if not ok:
+            logger.error("Failed to create workout: %s %s", r.status_code, r.text)
+        return ok, {"action": "create_workout", "title": wk.get("title"), "status": r.status_code}
+
+    async def _do_update_meal(upd: dict):
+        mid = upd.get("id")
+        r = await client.patch(
+            f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}",
+            headers=headers,
+            json={
+                "meal_type": upd.get("meal_type") or "meal",
+                "title": upd.get("title") or "",
+                "items": upd.get("items") or [],
+            },
+        )
+        return r.status_code == 200, {"action": "update_meal", "id": mid, "status": r.status_code}
+
+    async def _do_delete_meal(mid: str):
+        r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}", headers=headers)
+        if r.status_code == 404:
+            r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{mid}", headers=headers)
+            return r.status_code == 200, {"action": "delete_workout_fallback", "id": mid, "status": r.status_code}
+        return r.status_code == 200, {"action": "delete_meal", "id": mid, "status": r.status_code}
+
+    async def _do_update_workout(wupd: dict):
+        wid = wupd.get("id")
+        r = await client.patch(
+            f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}",
+            headers=headers,
+            json={
+                "title": wupd.get("title") or "Тренировка",
+                "category": wupd.get("category") or "general",
+                "duration_min": int(wupd.get("duration_min") or 30),
+                "burned_kcal": float(wupd.get("burned_kcal") or 0),
+                "metadata": wupd.get("metadata") or {},
+            },
+        )
+        return r.status_code == 200, {"action": "update_workout", "id": wid, "status": r.status_code}
+
+    async def _do_delete_workout(wid: str):
+        r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}", headers=headers)
+        return r.status_code == 200, {"action": "delete_workout", "id": wid, "status": r.status_code}
+
+    for meal in parsed.get("meals", []):
+        if meal.get("items"):
+            tasks.append(_do_create_meal(meal))
+    for wk in parsed.get("workouts", []):
+        tasks.append(_do_create_workout(wk))
+    for upd in parsed.get("meal_updates", []):
+        if upd.get("id"):
+            tasks.append(_do_update_meal(upd))
+    for d in parsed.get("meal_deletes", []):
+        mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
+        if mid:
+            tasks.append(_do_delete_meal(mid))
+    for wupd in parsed.get("workout_updates", []):
+        if wupd.get("id"):
+            tasks.append(_do_update_workout(wupd))
+    for wd in parsed.get("workout_deletes", []):
+        wid = wd.get("id") if isinstance(wd, dict) else (wd if isinstance(wd, str) else "")
+        if wid:
+            tasks.append(_do_delete_workout(wid))
+
+    if tasks:
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+        for item in results:
+            if isinstance(item, Exception):
+                logger.error("Diary write RPC failed: %s", item)
                 continue
-            r = await client.post(
-                f"{DIARY_SERVICE_URL}/api/diary/meals",
-                headers=headers,
-                json={
-                    "entry_date": entry_date,
-                    "meal_type": meal.get("meal_type") or "meal",
-                    "title": meal.get("title") or "",
-                    "items": items,
-                    "raw_transcript": transcript,
-                },
-            )
-            ok = r.status_code in (200, 201)
-            actions_log.append({"action": "create_meal", "title": meal.get("title"), "status": r.status_code})
+            ok, meta = item
+            actions_log.append(meta)
             if ok:
                 applied_count += 1
-            else:
-                logger.error("Failed to create meal: %s %s", r.status_code, r.text)
 
-        for wk in parsed.get("workouts", []):
-            r = await client.post(
-                f"{DIARY_SERVICE_URL}/api/diary/workouts",
-                headers=headers,
-                json={
-                    "entry_date": entry_date,
-                    "title": wk.get("title") or "Тренировка",
-                    "category": wk.get("category") or "general",
-                    "duration_min": int(wk.get("duration_min") or 30),
-                    "burned_kcal": float(wk.get("burned_kcal") or 0),
-                    "metadata": wk.get("metadata") or {},
-                    "raw_transcript": transcript,
-                },
-            )
-            ok = r.status_code in (200, 201)
-            actions_log.append({"action": "create_workout", "title": wk.get("title"), "status": r.status_code})
-            if ok:
-                applied_count += 1
-            else:
-                logger.error("Failed to create workout: %s %s", r.status_code, r.text)
+    summary = _build_summary(parsed)
+    parsed["applied"] = applied_count > 0
+    parsed["summary"] = summary
 
-        for upd in parsed.get("meal_updates", []):
-            mid = upd.get("id")
-            if not mid:
-                continue
-            r = await client.patch(
-                f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}",
-                headers=headers,
-                json={
-                    "meal_type": upd.get("meal_type") or "meal",
-                    "title": upd.get("title") or "",
-                    "items": upd.get("items") or [],
-                },
-            )
-            actions_log.append({"action": "update_meal", "id": mid, "status": r.status_code})
-            if r.status_code == 200:
-                applied_count += 1
+    if trace:
+        await trace.add_step(
+            "diary_apply",
+            "Запись в дневник (diary-service)",
+            status="ok" if applied_count > 0 else "warn",
+            duration_ms=int((time.monotonic() - t_apply) * 1000),
+            input_payload={"entry_date": entry_date, "operations": len(actions_log)},
+            output_payload={"applied_count": applied_count, "summary": summary, "actions": actions_log},
+        )
 
-        for d in parsed.get("meal_deletes", []):
-            mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
-            if mid:
-                r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}", headers=headers)
-                if r.status_code == 404:
-                    # Fallback in case the model placed a workout UUID into `delete`
-                    r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{mid}", headers=headers)
-                    actions_log.append({"action": "delete_workout_fallback", "id": mid, "status": r.status_code})
-                else:
-                    actions_log.append({"action": "delete_meal", "id": mid, "status": r.status_code})
-                if r.status_code == 200:
-                    applied_count += 1
-
-        for wupd in parsed.get("workout_updates", []):
-            wid = wupd.get("id")
-            if not wid:
-                continue
-            r = await client.patch(
-                f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}",
-                headers=headers,
-                json={
-                    "title": wupd.get("title") or "Тренировка",
-                    "category": wupd.get("category") or "general",
-                    "duration_min": int(wupd.get("duration_min") or 30),
-                    "burned_kcal": float(wupd.get("burned_kcal") or 0),
-                    "metadata": wupd.get("metadata") or {},
-                },
-            )
-            actions_log.append({"action": "update_workout", "id": wid, "status": r.status_code})
-            if r.status_code == 200:
-                applied_count += 1
-
-        for wd in parsed.get("workout_deletes", []):
-            wid = wd.get("id") if isinstance(wd, dict) else (wd if isinstance(wd, str) else "")
-            if wid:
-                r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}", headers=headers)
-                actions_log.append({"action": "delete_workout", "id": wid, "status": r.status_code})
-                if r.status_code == 200:
-                    applied_count += 1
-
-        summary = _build_summary(parsed)
-        parsed["applied"] = applied_count > 0
-        parsed["summary"] = summary
-
+    t_push = time.monotonic()
+    try:
+        push_payload = (
+            {
+                "title": "CaloriCheck · Готово",
+                "body": summary or "Запись добавлена в дневник",
+                "url": "/",
+                "tag": "caloricheck-voice",
+            }
+            if applied_count > 0
+            else {
+                "title": "CaloriCheck · Нужно уточнение",
+                "body": parsed.get("assistant_note") or "Не удалось распознать продукты.",
+                "url": "/",
+                "tag": "caloricheck-voice",
+            }
+        )
+        pr = await client.post(
+            f"{DIARY_SERVICE_URL}/api/diary/push/notify",
+            headers=headers,
+            json=push_payload,
+        )
         if trace:
             await trace.add_step(
-                "diary_apply",
-                "Запись в дневник (diary-service)",
-                status="ok" if applied_count > 0 else "warn",
-                duration_ms=int((time.monotonic() - t_apply) * 1000),
-                input_payload={"entry_date": entry_date, "operations": len(actions_log)},
-                output_payload={"applied_count": applied_count, "summary": summary, "actions": actions_log},
+                "web_push",
+                "Отправка Web Push",
+                status="ok" if pr.status_code < 400 else "error",
+                duration_ms=int((time.monotonic() - t_push) * 1000),
+                input_payload=push_payload,
+                output_payload={"http_status": pr.status_code},
             )
-
-        t_push = time.monotonic()
-        try:
-            push_payload = (
-                {
-                    "title": "CaloriCheck · Готово",
-                    "body": summary or "Запись добавлена в дневник",
-                    "url": "/",
-                    "tag": "caloricheck-voice",
-                }
-                if applied_count > 0
-                else {
-                    "title": "CaloriCheck · Нужно уточнение",
-                    "body": parsed.get("assistant_note") or "Не удалось распознать продукты.",
-                    "url": "/",
-                    "tag": "caloricheck-voice",
-                }
+    except Exception as exc:
+        logger.warning("Push notify failed: %s", exc)
+        if trace:
+            await trace.add_step(
+                "web_push",
+                "Отправка Web Push",
+                status="error",
+                duration_ms=int((time.monotonic() - t_push) * 1000),
+                error_text=str(exc),
             )
-            pr = await client.post(
-                f"{DIARY_SERVICE_URL}/api/diary/push/notify",
-                headers=headers,
-                json=push_payload,
-            )
-            if trace:
-                await trace.add_step(
-                    "web_push",
-                    "Отправка Web Push",
-                    status="ok" if pr.status_code < 400 else "error",
-                    duration_ms=int((time.monotonic() - t_push) * 1000),
-                    input_payload=push_payload,
-                    output_payload={"http_status": pr.status_code},
-                )
-        except Exception as exc:
-            logger.warning("Push notify failed: %s", exc)
-            if trace:
-                await trace.add_step(
-                    "web_push",
-                    "Отправка Web Push",
-                    status="error",
-                    duration_ms=int((time.monotonic() - t_push) * 1000),
-                    error_text=str(exc),
-                )
 
     return parsed
 
@@ -280,7 +296,8 @@ async def _run_voice_job(
         logger.info("Job %s started (user=%s, bytes=%d, ext=%s)", job_id, user_id, len(audio_bytes), ext)
         _set_job_progress(job_id, 14, "Распознаю речь…", 2, 6, next_cap=24)
         t_stt = time.monotonic()
-        transcript = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes, ext)
+        async with _stt_semaphore:
+            transcript = await asyncio.to_thread(transcribe_audio_bytes, audio_bytes, ext)
         stt_ms = int((time.monotonic() - t_stt) * 1000)
         logger.info("Job %s transcript: %r", job_id, transcript)
 
@@ -316,25 +333,26 @@ async def _run_voice_job(
         if normalized_text != transcript:
             await trace.update_transcript(normalized_text)
 
-        # Layer 2: Main LangGraph + MCP nutrition/workout agent
+        # Layer 2: Main LangGraph + MCP nutrition/workout agent (guarded by concurrency semaphore)
         _set_job_progress(job_id, 42, "Ищу продукты и КБЖУ…", 4, 6, next_cap=78)
-        draft = await run_nutrition_agent(
-            text=normalized_text,
-            timezone=timezone,
-            weight_kg=weight_kg,
-            user_id=user_id,
-            trace=trace,
-            on_progress=lambda pct, lbl: _set_job_progress(job_id, pct, lbl, 4, 6, next_cap=79),
-        )
+        async with _llm_semaphore:
+            draft = await run_nutrition_agent(
+                text=normalized_text,
+                timezone=timezone,
+                weight_kg=weight_kg,
+                user_id=user_id,
+                trace=trace,
+                on_progress=lambda pct, lbl: _set_job_progress(job_id, pct, lbl, 4, 6, next_cap=79),
+            )
 
-        # Layer 3: Final verification & auto-correction before persistence
-        _set_job_progress(job_id, 81, "Проверяю расчёты…", 5, 6, next_cap=93)
-        parsed = await verify_final_response_layer3(
-            normalized_text=normalized_text,
-            raw_transcript=transcript,
-            draft=draft,
-            trace=trace,
-        )
+            # Layer 3: Final verification & auto-correction before persistence
+            _set_job_progress(job_id, 81, "Проверяю расчёты…", 5, 6, next_cap=93)
+            parsed = await verify_final_response_layer3(
+                normalized_text=normalized_text,
+                raw_transcript=transcript,
+                draft=draft,
+                trace=trace,
+            )
 
         _set_job_progress(job_id, 95, "Сохраняю в дневник…", 6, 6, next_cap=99)
         result = await _apply_to_diary_and_notify(parsed, user_id, trace=trace)
@@ -506,6 +524,6 @@ async def get_job_status(
     x_user_id: str = Header(default="", alias="X-User-ID"),
 ):
     job = _jobs.get(job_id)
-    if not job or (job.get("user_id") and x_user_id and job["user_id"] != x_user_id):
+    if not job or not x_user_id or job.get("user_id") != x_user_id:
         raise HTTPException(status_code=404, detail="job not found")
     return {k: v for k, v in job.items() if k not in ("user_id", "created_ts")}

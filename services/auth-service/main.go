@@ -20,6 +20,15 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+var authLogClient = &http.Client{
+	Timeout: 2 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     90 * time.Second,
+	},
+}
+
 func emitAuthLog(level, message, method, path string, status int, userID string) {
 	diaryURL := os.Getenv("DIARY_SERVICE_URL")
 	if diaryURL == "" {
@@ -39,8 +48,7 @@ func emitAuthLog(level, message, method, path string, status int, userID string)
 		if err != nil {
 			return
 		}
-		client := &http.Client{Timeout: 2 * time.Second}
-		resp, err := client.Post(strings.TrimRight(diaryURL, "/")+"/internal/logs", "application/json", bytes.NewReader(b))
+		resp, err := authLogClient.Post(strings.TrimRight(diaryURL, "/")+"/internal/logs", "application/json", bytes.NewReader(b))
 		if err == nil {
 			resp.Body.Close()
 		}
@@ -410,7 +418,16 @@ func main() {
 	}
 
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dbURL)
+	poolCfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		log.Fatalf("unable to parse db config: %v", err)
+	}
+	poolCfg.MaxConns = 25
+	poolCfg.MinConns = 4
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
 		log.Fatalf("unable to connect to db: %v", err)
 	}

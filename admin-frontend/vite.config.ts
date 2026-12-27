@@ -3,13 +3,13 @@ import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
-  base: '/admin/',
+  base: '/',
   plugins: [react(), tailwindcss()],
   server: {
     port: 5174,
     proxy: {
-      '/api': {
-        target: 'http://localhost:8088',
+      '/api/admin': {
+        target: 'http://localhost:8089',
         changeOrigin: true,
       },
     },

@@ -1,7 +1,7 @@
 # Admin Observability Frontend (`admin-frontend/`)
 
 ## Purpose
-Standalone React + TypeScript observability and LLM tracing dashboard for CaloriCheck, served at `https://calorivoice.uk/admin/` (and locally via `http://127.0.0.1:8088/admin/`).
+Standalone **local-only** React + TypeScript observability and LLM tracing dashboard for CaloriCheck, served exclusively on **`http://127.0.0.1:8089/`** (NEVER exposed to the public internet or `calorivoice.uk`).
 
 ## Features
 - **LLM Traces (Accordion Timeline):** Lists every voice/text LLM request; clicking any row expands a step-by-step execution timeline (`audio_received` → `stt_whisper` → `llm_call` → `tool_call` (MCP) → `llm_parse` → `diary_apply` → `web_push`) with per-step latency bars and formatted Input/Output JSON payloads.
@@ -9,6 +9,6 @@ Standalone React + TypeScript observability and LLM tracing dashboard for Calori
 - **System Health:** Live health probes and 24-hour metrics.
 
 ## Build & Hosting
-- Built with Vite (`base: '/admin/'`) and served by Nginx inside `caloricheck-admin` container.
-- Proxied by `api-gateway` under `/admin/`.
-- Authenticates against `/api/auth/login` and reads `/api/admin/*`.
+- Built with Vite (`base: '/'`) and served by Nginx inside `caloricheck-admin` container on `127.0.0.1:8089:80`.
+- Nginx proxies `/api/admin/*` directly to `http://diary-service:8082` inside the private Docker network.
+- Authenticates via `POST /api/admin/login` with dedicated `ADMIN_USERNAME` / `ADMIN_PASSWORD`.

@@ -44,6 +44,9 @@ services:
     environment:
       PORT: 8082
       DATABASE_URL: ${DATABASE_URL:-postgres://caloricheck:caloricheck_secret@postgres:5432/caloricheck?sslmode=disable}
+      JWT_SECRET: ${JWT_SECRET:-caloricheck_local_dev_jwt_secret_key_2026_secure}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-27-r1}
     depends_on:
       postgres:
@@ -84,19 +87,15 @@ services:
     environment:
       PORT: 8080
       JWT_SECRET: ${JWT_SECRET:-caloricheck_local_dev_jwt_secret_key_2026_secure}
-      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
-      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       AUTH_SERVICE_URL: http://auth-service:8081
       DIARY_SERVICE_URL: http://diary-service:8082
       AI_SERVICE_URL: http://ai-orchestrator:8083
       FRONTEND_URL: http://frontend:80
-      ADMIN_FRONTEND_URL: http://admin-frontend:80
     depends_on:
       - auth-service
       - diary-service
       - ai-orchestrator
       - frontend
-      - admin-frontend
 
   frontend:
     build:
@@ -105,12 +104,17 @@ services:
     container_name: caloricheck-frontend
     restart: unless-stopped
 
+  # Standalone local-only Admin Observability UI (NEVER exposed via Cloudflare Tunnel)
   admin-frontend:
     build:
       context: ./admin-frontend
       dockerfile: Dockerfile
     container_name: caloricheck-admin
     restart: unless-stopped
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-8089}:80"
+    depends_on:
+      - diary-service
 
   tunnel:
     image: cloudflare/cloudflared:latest

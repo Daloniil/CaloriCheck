@@ -10,6 +10,19 @@ import httpx
 logger = logging.getLogger("caloricheck.telemetry")
 DIARY_SERVICE_URL = os.getenv("DIARY_SERVICE_URL", "http://diary-service:8082").rstrip("/")
 
+# Shared keep-alive HTTP client for zero-handshake telemetry RPCs
+_telemetry_client: httpx.AsyncClient | None = None
+
+
+def _get_client() -> httpx.AsyncClient:
+    global _telemetry_client
+    if _telemetry_client is None or _telemetry_client.is_closed:
+        _telemetry_client = httpx.AsyncClient(
+            timeout=2.5,
+            limits=httpx.Limits(max_connections=64, max_keepalive_connections=20, keepalive_expiry=60.0),
+        )
+    return _telemetry_client
+
 
 def _safe_json(value: Any, max_chars: int = 12000) -> Any:
     """Ensure payload is JSON-serializable and bounded in size."""
@@ -47,14 +60,13 @@ async def emit_log(
         "metadata": _safe_json(metadata or {}),
     }
     try:
-        async with httpx.AsyncClient(timeout=2.0) as client:
-            await client.post(f"{DIARY_SERVICE_URL}/internal/logs", json=payload)
+        await _get_client().post(f"{DIARY_SERVICE_URL}/internal/logs", json=payload)
     except Exception as exc:
         logger.debug("emit_log skipped: %s", exc)
 
 
 class TraceRecorder:
-    """Best-effort step-by-step recorder for a single voice/LLM pipeline execution."""
+    """Best-effort step-by-step recorder using pooled keep-alive HTTP connections."""
 
     def __init__(
         self,
@@ -84,8 +96,7 @@ class TraceRecorder:
             "model": self.model,
         }
         try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                await client.post(f"{DIARY_SERVICE_URL}/internal/traces", json=payload)
+            await _get_client().post(f"{DIARY_SERVICE_URL}/internal/traces", json=payload)
         except Exception as exc:
             logger.debug("trace.start skipped: %s", exc)
 
@@ -112,22 +123,20 @@ class TraceRecorder:
             "error_text": error_text[:2000] if error_text else "",
         }
         try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                await client.post(
-                    f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}/steps",
-                    json=payload,
-                )
+            await _get_client().post(
+                f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}/steps",
+                json=payload,
+            )
         except Exception as exc:
             logger.debug("trace.add_step skipped: %s", exc)
 
     async def update_transcript(self, transcript: str) -> None:
         self.transcript = transcript
         try:
-            async with httpx.AsyncClient(timeout=2.0) as client:
-                await client.patch(
-                    f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}",
-                    json={"transcript": transcript},
-                )
+            await _get_client().patch(
+                f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}",
+                json={"transcript": transcript},
+            )
         except Exception as exc:
             logger.debug("trace.update_transcript skipped: %s", exc)
 
@@ -148,10 +157,9 @@ class TraceRecorder:
             "result_summary": _safe_json(result_summary if result_summary is not None else {}),
         }
         try:
-            async with httpx.AsyncClient(timeout=2.5) as client:
-                await client.patch(
-                    f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}",
-                    json=payload,
-                )
+            await _get_client().patch(
+                f"{DIARY_SERVICE_URL}/internal/traces/{self.trace_id}",
+                json=payload,
+            )
         except Exception as exc:
             logger.debug("trace.finish skipped: %s", exc)

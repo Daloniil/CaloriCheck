@@ -632,7 +632,16 @@ func main() {
 		log.Fatal("DATABASE_URL is required")
 	}
 
-	pool, err := pgxpool.New(context.Background(), dbURL)
+	poolCfg, err := pgxpool.ParseConfig(dbURL)
+	if err != nil {
+		log.Fatalf("unable to parse db config: %v", err)
+	}
+	poolCfg.MaxConns = 30
+	poolCfg.MinConns = 4
+	poolCfg.MaxConnLifetime = 30 * time.Minute
+	poolCfg.MaxConnIdleTime = 5 * time.Minute
+
+	pool, err := pgxpool.NewWithConfig(context.Background(), poolCfg)
 	if err != nil {
 		log.Fatalf("unable to connect to db: %v", err)
 	}
@@ -675,11 +684,12 @@ func main() {
 	mux.HandleFunc("GET /api/foods/search", srv.handleFoodSearch)
 	mux.HandleFunc("POST /api/foods/cache", srv.handleFoodCacheUpsert)
 
-	// Admin Observability API (protected by JWT in api-gateway)
-	mux.HandleFunc("GET /api/admin/overview", srv.handleAdminOverview)
-	mux.HandleFunc("GET /api/admin/traces", srv.handleAdminListTraces)
-	mux.HandleFunc("GET /api/admin/traces/{id}", srv.handleAdminGetTrace)
-	mux.HandleFunc("GET /api/admin/logs", srv.handleAdminListLogs)
+	// Local-only Admin Observability API (not exposed by api-gateway; proxied only by local admin-frontend)
+	mux.HandleFunc("POST /api/admin/login", srv.handleAdminLogin)
+	mux.HandleFunc("GET /api/admin/overview", srv.requireAdminAuth(srv.handleAdminOverview))
+	mux.HandleFunc("GET /api/admin/traces", srv.requireAdminAuth(srv.handleAdminListTraces))
+	mux.HandleFunc("GET /api/admin/traces/{id}", srv.requireAdminAuth(srv.handleAdminGetTrace))
+	mux.HandleFunc("GET /api/admin/logs", srv.requireAdminAuth(srv.handleAdminListLogs))
 
 	// Internal Observability Ingest (Docker network only, not exposed via api-gateway)
 	mux.HandleFunc("POST /internal/logs", srv.handleInternalIngestLog)

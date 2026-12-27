@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -9,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
 )
 
 type ServiceLogEntry struct {
@@ -266,7 +269,80 @@ func (s *Server) handleInternalFinishTrace(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// ---- Admin Read Endpoints (JWT-protected via api-gateway) ----
+// ---- Admin Auth & Read Endpoints (ONLY accessible via local-only admin-frontend on 127.0.0.1:8089) ----
+
+func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	adminUser := os.Getenv("ADMIN_USERNAME")
+	if adminUser == "" {
+		adminUser = "admin"
+	}
+	adminPass := os.Getenv("ADMIN_PASSWORD")
+	jwtSecret := []byte(os.Getenv("JWT_SECRET"))
+	if adminPass == "" || len(jwtSecret) == 0 {
+		writeError(w, http.StatusServiceUnavailable, "admin account is not configured")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	uOk := subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Username)), []byte(adminUser)) == 1
+	pOk := subtle.ConstantTimeCompare([]byte(req.Password), []byte(adminPass)) == 1
+	if !uOk || !pOk {
+		writeError(w, http.StatusUnauthorized, "Неверный логин или пароль администратора")
+		return
+	}
+	now := time.Now()
+	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
+		"sub":      "admin",
+		"username": adminUser,
+		"role":     "admin",
+		"iat":      now.Unix(),
+		"exp":      now.Add(7 * 24 * time.Hour).Unix(),
+	})
+	signed, err := tok.SignedString(jwtSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to sign admin token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token": signed,
+		"username":     adminUser,
+		"role":         "admin",
+	})
+}
+
+func (s *Server) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		jwtSecret := []byte(os.Getenv("JWT_SECRET"))
+		authHeader := r.Header.Get("Authorization")
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			writeError(w, http.StatusUnauthorized, "missing admin token")
+			return
+		}
+		tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
+		token, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+			if t.Method != jwt.SigningMethodHS256 {
+				return nil, jwt.ErrSignatureInvalid
+			}
+			return jwtSecret, nil
+		})
+		if err != nil || !token.Valid {
+			writeError(w, http.StatusUnauthorized, "invalid or expired admin token")
+			return
+		}
+		claims, ok := token.Claims.(jwt.MapClaims)
+		if !ok || claims["role"] != "admin" {
+			writeError(w, http.StatusForbidden, "admin access required")
+			return
+		}
+		next(w, r)
+	}
+}
 
 type ServiceHealthItem struct {
 	Name      string `json:"name"`
