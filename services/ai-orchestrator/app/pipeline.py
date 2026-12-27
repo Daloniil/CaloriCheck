@@ -5,58 +5,45 @@ import re
 import time
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from app.telemetry import TraceRecorder
 
 logger = logging.getLogger("caloricheck.pipeline")
 
-LAYER1_PROMPT = """Ты — Слой 1 (валидатор и корректор распознавания речи Whisper) в приложении CaloriCheck.
-Пользователь надиктовал голосовое сообщение о еде или тренировке. Whisper мог допустить ошибки:
-- исказить названия блюд/продуктов («курка» -> «курица», «биг мак» -> «бигмак», «кола зеро» -> «кола зиро», «прот» -> «протеин», «греча» -> «гречка»)
-- слитно или странно записать граммовки («двести грамм» -> «200 г», «полкило» -> «500 г», «полторы сотни» -> «150 г»)
-- оставить слова-паразиты («ну», «типа», «короче», «эээ»)
-- записать случайный шум или обрывок речи без смысла
+LAYER1_PROMPT = """Ты — Слой 1 (быстрый корректор распознавания речи Whisper) в CaloriCheck.
+Исправь ошибки распознавания речи Whisper, удали слова-паразиты («ну», «короче», «смотри», «типа», «как его», «вроде бы всё») и приведи граммовки к числам.
+Типичные фонетические ошибки Whisper:
+- «курку» -> «курицу», «греча» -> «гречка», «полторы сотни» -> «150 г», «сотку» -> «100 г»
+- «самрсбе / самерсби» -> «сидр Somersby (330 мл)», «рыбул / редбул» -> «энергетик Red Bull (250 мл)»
+- «листья в норе / листья норе» -> «листья нори», «прот» -> «протеин», «рамён» -> «рамен»
+НЕ выдумывай продуктов, которых не было в речи.
 
-Твоя задача:
-1. Определи, содержит ли текст осмысленный запрос о еде, напитках, тренировках или редактировании/удалении записей в дневнике.
-2. Если да — аккуратно исправь ошибки распознавания речи, приведи граммовки и время к понятному виду, НЕ выдумывая продуктов, которых не было в речи.
-3. Верни ТОЛЬКО валидный JSON строго следующей структуры:
+Верни ТОЛЬКО валидный JSON:
 {
   "is_valid": true,
   "intent": "add | edit | delete | mixed | unclear",
-  "normalized_text": "Чёткий исправленный текст на русском для основного ИИ-агента",
-  "corrections": ["список коротких пояснений, что исправлено (или пустой массив)"],
-  "reason": "Если is_valid=false — короткое вежливое объяснение пользователю на русском, иначе пустая строка"
+  "normalized_text": "Чёткий исправленный текст на русском",
+  "corrections": ["короткое пояснение правки"],
+  "reason": ""
 }
 """
 
-LAYER3_PROMPT = """Ты — Слой 3 (финальный аудитор качества) в приложении CaloriCheck.
-Перед тобой:
-1) Исходный нормализованный запрос пользователя.
-2) Предварительный JSON-ответ основного ИИ-агента, который сейчас будет записан в базу данных.
-3) Результаты автоматических математических проверок.
+LAYER3_PROMPT = """Ты — Слой 3 (быстрый финальный аудитор JSON) в CaloriCheck.
+Проверь предварительный JSON-ответ перед записью в БД:
+1. Все ли продукты/тренировки из запроса учтены?
+2. Реалистичны ли КБЖУ для указанных порций?
+3. Все ли `title` и `items[].name` написаны на естественном РУССКОМ языке (без латиницы и КАПСЛОКА)?
+4. Заполнены ли `entry_date` (YYYY-MM-DD) и неотрицательные числа?
 
-Проверь ответ по 5 критериям:
-1. ПОЛНОТА: все ли продукты/тренировки из запроса пользователя учтены? Нет ли выдуманных позиций?
-2. РЕАЛИСТИЧНОСТЬ КБЖУ: адекватны ли калории и БЖУ для указанных граммовок? (Например, 100 г огурцов ~15 ккал, 100 г куриной грудки ~165 ккал / 31 г белка, кола зиро ~0-5 ккал). Проверь, что kcal ≈ 4*protein_g + 9*fat_g + 4*carbs_g (допускается отклонение до 20% из-за клетчатки/алкоголя/округления).
-3. ЯЗЫК: все `title` и `items[].name` ДОЛЖНЫ быть на красивом естественном РУССКОМ языке (без английских слов и без КАПСЛОКА).
-4. ЦЕЛОСТНОСТЬ ПОЛЕЙ: корректный `entry_date` (YYYY-MM-DD), неотрицательные числа, непустые `items` в каждом приёме пищи.
-5. СООТВЕТСТВИЕ ОПЕРАЦИИ: если пользователь просил добавить — данные в `meals`/`workouts`; если изменить/удалить — в `*_updates`/`*_deletes`.
-
-Если всё корректно — верни `"approved": true, "issues": [], "corrected": null`.
-Если нашёл ошибки (например, английское название, нереалистичные калории, арифметическая ошибка или пропущенный продукт) — перечисли их в `issues` и верни ПОЛНЫЙ исправленный JSON в поле `corrected` (с сохранением всех полей: `entry_date`, `date_label`, `meals`, `workouts`, `meal_updates`, `meal_deletes`, `workout_updates`, `workout_deletes`, `assistant_note`).
-
-Верни ТОЛЬКО валидный JSON формата:
-{
-  "approved": true,
-  "issues": [],
-  "corrected": null
-}
+Если всё хорошо — верни {"approved": true, "issues": [], "corrected": null}.
+Если есть ошибки — укажи их в "issues" и верни исправленный объект в "corrected".
+Верни ТОЛЬКО валидный JSON.
 """
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{4,}")
+_NO_THINK_PREFILL = AIMessage(content="<think>\n\n</think>\n")
 
 
 def _extract_json(text: str) -> dict:
@@ -81,13 +68,15 @@ def _content_to_str(content: Any) -> str:
     return str(content or "")
 
 
-def _get_llm() -> ChatOpenAI:
+def _get_fast_llm(max_tokens: int = 2048) -> ChatOpenAI:
     return ChatOpenAI(
         base_url=os.getenv("LLM_BASE_URL", "http://host.docker.internal:1234/v1"),
         api_key=os.getenv("LLM_API_KEY", "lm-studio"),
         model=os.getenv("LLM_MODEL", "qwen3.5-35b-a3b"),
         temperature=0.0,
-        timeout=90,
+        timeout=45,
+        max_retries=0,
+        max_tokens=max_tokens,
     )
 
 
@@ -95,7 +84,7 @@ async def validate_transcript_layer1(
     raw_transcript: str,
     trace: TraceRecorder | None = None,
 ) -> dict:
-    """Layer 1: Validate and normalize raw Whisper transcript before the main agent runs."""
+    """Layer 1: Fast non-thinking validation & normalization of Whisper transcript."""
     text = (raw_transcript or "").strip()
     t0 = time.monotonic()
 
@@ -118,12 +107,13 @@ async def validate_transcript_layer1(
             )
         return res
 
-    llm = _get_llm()
+    llm = _get_fast_llm(max_tokens=900)
     try:
         resp = await llm.ainvoke(
             [
                 SystemMessage(content=LAYER1_PROMPT),
                 HumanMessage(content=f"Сырой текст от Whisper:\n{text}"),
+                _NO_THINK_PREFILL,
             ]
         )
         dur_ms = int((time.monotonic() - t0) * 1000)
@@ -175,8 +165,8 @@ async def validate_transcript_layer1(
         return fallback
 
 
-def _run_math_sanity_checks(draft: dict) -> list[str]:
-    """Deterministic checks on macros, portion math, and Russian naming before LLM audit."""
+def normalize_and_check_math(draft: dict) -> list[str]:
+    """Deterministic portion recalculation + sanity checks before LLM audit."""
     flags: list[str] = []
 
     for m_idx, meal in enumerate(draft.get("meals", [])):
@@ -191,6 +181,22 @@ def _run_math_sanity_checks(draft: dict) -> list[str]:
                 flags.append(f"meal[{m_idx}].items[{i_idx}].name в КАПСЛОКЕ: '{name}'")
 
             grams = float(item.get("grams") or 0)
+            kcal_100 = float(item.get("kcal_100g") or 0)
+            p_100 = float(item.get("protein_100g") or 0)
+            f_100 = float(item.get("fat_100g") or 0)
+            c_100 = float(item.get("carbs_100g") or 0)
+
+            # Deterministically compute exact portion values from per-100g when available
+            if grams > 0 and kcal_100 > 0:
+                factor = grams / 100.0
+                item["kcal"] = round(kcal_100 * factor, 1)
+                if p_100 > 0 or float(item.get("protein_g") or 0) == 0:
+                    item["protein_g"] = round(p_100 * factor, 1)
+                if f_100 > 0 or float(item.get("fat_g") or 0) == 0:
+                    item["fat_g"] = round(f_100 * factor, 1)
+                if c_100 > 0 or float(item.get("carbs_g") or 0) == 0:
+                    item["carbs_g"] = round(c_100 * factor, 1)
+
             kcal = float(item.get("kcal") or 0)
             p = float(item.get("protein_g") or 0)
             f = float(item.get("fat_g") or 0)
@@ -201,20 +207,10 @@ def _run_math_sanity_checks(draft: dict) -> list[str]:
             if kcal < 0 or p < 0 or f < 0 or c < 0:
                 flags.append(f"'{name}': отрицательные КБЖУ")
 
-            # Check kcal vs 100g reference if provided
-            kcal_100 = float(item.get("kcal_100g") or 0)
-            if kcal_100 > 0 and grams > 0:
-                expected_kcal = kcal_100 * grams / 100.0
-                if abs(expected_kcal - kcal) > max(15.0, expected_kcal * 0.15):
-                    flags.append(
-                        f"'{name}': kcal={kcal:.1f}, но {kcal_100:.1f}/100г * {grams:.0f}г = {expected_kcal:.1f}"
-                    )
-
-            # Atwater sanity check (4P + 9F + 4C)
             atwater = 4.0 * p + 9.0 * f + 4.0 * c
-            if kcal > 30 and abs(atwater - kcal) > max(35.0, kcal * 0.30):
+            if kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
                 flags.append(
-                    f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ по Атуотеру ({atwater:.1f})"
+                    f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ ({atwater:.1f})"
                 )
 
     for w_idx, wk in enumerate(draft.get("workouts", [])):
@@ -232,11 +228,10 @@ async def verify_final_response_layer3(
     draft: dict,
     trace: TraceRecorder | None = None,
 ) -> dict:
-    """Layer 3: Deterministic sanity checks + LLM verification/correction before DB persistence."""
+    """Layer 3: Deterministic portion math + fast non-thinking LLM audit before DB persistence."""
     t0 = time.monotonic()
-    math_flags = _run_math_sanity_checks(draft)
+    math_flags = normalize_and_check_math(draft)
 
-    # Compact copy for the auditor prompt (exclude huge raw_model_output if any)
     audit_payload = {
         k: draft.get(k)
         for k in (
@@ -252,18 +247,18 @@ async def verify_final_response_layer3(
         )
     }
 
-    llm = _get_llm()
+    llm = _get_fast_llm(max_tokens=3072)
     try:
         user_msg = (
-            f"Нормализованный запрос пользователя: {normalized_text}\n"
-            f"Исходный текст Whisper: {raw_transcript}\n"
-            f"Автоматические проверки (замечания): {json.dumps(math_flags, ensure_ascii=False)}\n"
-            f"Предварительный JSON-ответ агента:\n{json.dumps(audit_payload, ensure_ascii=False, indent=2)}"
+            f"Запрос пользователя: {normalized_text}\n"
+            f"Авто-проверки: {json.dumps(math_flags, ensure_ascii=False)}\n"
+            f"JSON-ответ:\n{json.dumps(audit_payload, ensure_ascii=False)}"
         )
         resp = await llm.ainvoke(
             [
                 SystemMessage(content=LAYER3_PROMPT),
                 HumanMessage(content=user_msg),
+                _NO_THINK_PREFILL,
             ]
         )
         dur_ms = int((time.monotonic() - t0) * 1000)
@@ -290,6 +285,7 @@ async def verify_final_response_layer3(
             ):
                 if key in corrected and corrected[key] is not None:
                     merged[key] = corrected[key]
+            normalize_and_check_math(merged)
             merged["transcript"] = raw_transcript
             final_result = merged
             corrected_applied = True
@@ -300,12 +296,15 @@ async def verify_final_response_layer3(
                 "Слой 3 · Финальная проверка ответа",
                 status="ok" if (approved and not corrected_applied) else "warn",
                 duration_ms=dur_ms,
-                input_payload={"math_flags": math_flags, "draft_summary": {
-                    "meals": len(draft.get("meals", [])),
-                    "workouts": len(draft.get("workouts", [])),
-                    "updates": len(draft.get("meal_updates", [])) + len(draft.get("workout_updates", [])),
-                    "deletes": len(draft.get("meal_deletes", [])) + len(draft.get("workout_deletes", [])),
-                }},
+                input_payload={
+                    "math_flags": math_flags,
+                    "draft_summary": {
+                        "meals": len(draft.get("meals", [])),
+                        "workouts": len(draft.get("workouts", [])),
+                        "updates": len(draft.get("meal_updates", [])) + len(draft.get("workout_updates", [])),
+                        "deletes": len(draft.get("meal_deletes", [])) + len(draft.get("workout_deletes", [])),
+                    },
+                },
                 output_payload={
                     "approved": approved,
                     "corrected_applied": corrected_applied,

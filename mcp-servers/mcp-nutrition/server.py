@@ -71,7 +71,7 @@ async def _search_open_food_facts(client: httpx.AsyncClient, query: str) -> list
                 "page_size": 5,
             },
             headers={"User-Agent": OFF_USER_AGENT},
-            timeout=5.0,
+            timeout=3.0,
         )
         if r.status_code != 200:
             return results
@@ -109,7 +109,7 @@ async def _search_usda(client: httpx.AsyncClient, query: str) -> list[tuple[dict
                 "api_key": USDA_API_KEY,
                 "pageSize": 5,
             },
-            timeout=5.0,
+            timeout=3.0,
         )
         if r.status_code != 200:
             return results
