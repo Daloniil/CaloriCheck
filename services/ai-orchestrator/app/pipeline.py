@@ -33,16 +33,21 @@ LAYER1_PROMPT = """Ты — Слой 1 (быстрый корректор рас
 LAYER3_PROMPT = """Ты — Слой 3 (быстрый финальный аудитор JSON) в CaloriCheck.
 Проверь предварительный JSON-ответ перед записью в БД:
 1. Все ли продукты/тренировки из запроса учтены?
-2. Реалистичны ли КБЖУ для указанных порций?
-3. Все ли `title` и `items[].name` написаны на естественном РУССКОМ языке (без латиницы и КАПСЛОКА)?
+2. Реалистичны ли КБЖУ для указанных порций? (Для алкогольных напитков — вина, сидра, пива и т.д. — калории выше суммы БЖУ за счёт этанола, это норма.)
+3. Все ли `title` и `items[].name` написаны на естественном русском языке (без КАПСЛОКА и без сырых английских названий из USDA вроде "CHICKEN BREAST")? При этом названия брендов на латинице внутри русского названия (например, «Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ — НЕ считай их ошибкой!
 4. Заполнены ли `entry_date` (YYYY-MM-DD) и неотрицательные числа?
 
 Если всё хорошо — верни {"approved": true, "issues": [], "corrected": null}.
-Если есть ошибки — укажи их в "issues" и верни исправленный объект в "corrected".
+Если есть реальные ошибки — укажи их в "issues" и верни исправленный объект в "corrected".
 Верни ТОЛЬКО валидный JSON.
 """
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{4,}")
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_ALCOHOL_RE = re.compile(
+    r"(вин[оае]|сидр|пив[оа]|водк|виски|джин|ром\b|шампан|просек|коктейл|лик[её]р|аперол|текил|коньяк|бренди|вермут|мартини)",
+    re.IGNORECASE,
+)
 _NO_THINK_PREFILL = AIMessage(content="<think>\n\n</think>\n")
 
 
@@ -171,12 +176,14 @@ def normalize_and_check_math(draft: dict) -> list[str]:
 
     for m_idx, meal in enumerate(draft.get("meals", [])):
         title = str(meal.get("title") or "")
-        if _ASCII_WORD_RE.search(title):
-            flags.append(f"meal[{m_idx}].title содержит латиницу: '{title}'")
+        if _ASCII_WORD_RE.search(title) and not _CYRILLIC_RE.search(title):
+            flags.append(f"meal[{m_idx}].title не переведён на русский: '{title}'")
         for i_idx, item in enumerate(meal.get("items") or []):
             name = str(item.get("name") or "")
-            if _ASCII_WORD_RE.search(name):
-                flags.append(f"meal[{m_idx}].items[{i_idx}].name содержит латиницу: '{name}'")
+            # Allow Latin brand names inside Russian titles (e.g. "Сидр Somersby", "Энергетик Red Bull"),
+            # flag only untranslated English-only entries (e.g. "CHICKEN BREAST")
+            if _ASCII_WORD_RE.search(name) and not _CYRILLIC_RE.search(name):
+                flags.append(f"meal[{m_idx}].items[{i_idx}].name не переведён на русский: '{name}'")
             if name.isupper() and len(name) >= 4:
                 flags.append(f"meal[{m_idx}].items[{i_idx}].name в КАПСЛОКЕ: '{name}'")
 
@@ -208,7 +215,8 @@ def normalize_and_check_math(draft: dict) -> list[str]:
                 flags.append(f"'{name}': отрицательные КБЖУ")
 
             atwater = 4.0 * p + 9.0 * f + 4.0 * c
-            if kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
+            is_alcohol = bool(_ALCOHOL_RE.search(name))
+            if not is_alcohol and kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
                 flags.append(
                     f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ ({atwater:.1f})"
                 )
