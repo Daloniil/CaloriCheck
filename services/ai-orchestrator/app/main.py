@@ -142,7 +142,12 @@ async def _apply_to_diary_and_notify(
             mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
             if mid:
                 r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}", headers=headers)
-                actions_log.append({"action": "delete_meal", "id": mid, "status": r.status_code})
+                if r.status_code == 404:
+                    # Fallback in case the model placed a workout UUID into `delete`
+                    r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{mid}", headers=headers)
+                    actions_log.append({"action": "delete_workout_fallback", "id": mid, "status": r.status_code})
+                else:
+                    actions_log.append({"action": "delete_meal", "id": mid, "status": r.status_code})
                 if r.status_code == 200:
                     applied_count += 1
 

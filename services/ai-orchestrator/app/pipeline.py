@@ -16,10 +16,10 @@ LAYER1_PROMPT = """Ты — Слой 1 (быстрый корректор рас
 Исправь ошибки распознавания речи Whisper, удали слова-паразиты («ну», «короче», «смотри», «типа», «как его», «вроде бы всё») и приведи граммовки к числам.
 Типичные фонетические ошибки Whisper:
 - «курку» -> «курицу», «греча» -> «гречка», «приветки» -> «креветки», «полторы сотни» -> «150 г», «сотку» -> «100 г»
-- «там ям / том ям» -> «суп Том Ям», «рамён» -> «рамен», «листья в норе / листья норе» -> «листья нори»
-- «самрсбе / сам разби / самерсби» -> «сидр Somersby (330 мл)», «рыбул / редбул» -> «энергетик Red Bull (250 мл)»
+- «там ям / том ям / там ямахши» -> «суп Том Ям», «рамён / рамён с винной» -> «рамен свиной», «листья в норе / листья норе» -> «листья нори»
+- «самрсбе / сам разби / саморезби / самерсби» -> «сидр Somersby», «рыбул / редбул» -> «энергетик Red Bull»
 - «пробу тылку» -> «про бутылку», «прот» -> «протеин»
-НЕ выдумывай продуктов, которых не было в речи, и НЕ удаляй слова из названий блюд (например, «там ям» — это «Том Ям», а не «ям»).
+НЕ выдумывай продуктов, которых не было в речи, и НЕ теряй слова из названий блюд.
 
 Верни ТОЛЬКО валидный JSON:
 {
@@ -31,16 +31,11 @@ LAYER1_PROMPT = """Ты — Слой 1 (быстрый корректор рас
 }
 """
 
-LAYER3_PROMPT = """Ты — Слой 3 (быстрый финальный аудитор JSON) в CaloriCheck.
-Проверь предварительный JSON-ответ перед записью в БД:
-1. Все ли продукты/тренировки из запроса учтены?
-2. Реалистичны ли КБЖУ для указанных порций? (Для алкогольных напитков — вина, сидра, пива и т.д. — калории выше суммы БЖУ за счёт этанола, это норма.)
-3. Все ли `title` и `items[].name` написаны на естественном русском языке (без КАПСЛОКА и без сырых английских названий из USDA вроде "CHICKEN BREAST")? При этом названия брендов на латинице внутри русского названия (например, «Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ — НЕ считай их ошибкой!
-4. Заполнены ли `entry_date` (YYYY-MM-DD) и неотрицательные числа?
-
-Если всё хорошо — верни {"approved": true, "issues": [], "corrected": null}.
-Если есть реальные ошибки — укажи их в "issues" и верни исправленный объект в "corrected".
-Верни ТОЛЬКО валидный JSON.
+LAYER3_FIX_PROMPT = """Ты — Слой 3 (быстрый корректор аномалий JSON) в CaloriCheck.
+Авто-проверка нашла конкретные проблемы в JSON перед записью в БД.
+Исправь ТОЛЬКО указанные проблемы (например, переведи сырое английское название из USDA на русский или исправь нереалистичные КБЖУ).
+Названия брендов на латинице внутри русского названия («Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ.
+Верни ТОЛЬКО валидный JSON: {"approved": false, "issues": [...], "corrected": <исправленный объект>}.
 """
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]{4,}")
@@ -74,13 +69,13 @@ def _content_to_str(content: Any) -> str:
     return str(content or "")
 
 
-def _get_fast_llm(max_tokens: int = 2048) -> ChatOpenAI:
+def _get_fast_llm(max_tokens: int = 1200, timeout: int = 35) -> ChatOpenAI:
     return ChatOpenAI(
         base_url=os.getenv("LLM_BASE_URL", "http://host.docker.internal:1234/v1"),
         api_key=os.getenv("LLM_API_KEY", "lm-studio"),
         model=os.getenv("LLM_MODEL", "qwen3.5-35b-a3b"),
         temperature=0.0,
-        timeout=45,
+        timeout=timeout,
         max_retries=0,
         max_tokens=max_tokens,
     )
@@ -113,7 +108,7 @@ async def validate_transcript_layer1(
             )
         return res
 
-    llm = _get_fast_llm(max_tokens=900)
+    llm = _get_fast_llm(max_tokens=700, timeout=30)
     try:
         resp = await llm.ainvoke(
             [
@@ -171,58 +166,115 @@ async def validate_transcript_layer1(
         return fallback
 
 
+def _recalc_item(item: dict) -> None:
+    grams = float(item.get("grams") or 0)
+    kcal_100 = float(item.get("kcal_100g") or 0)
+    p_100 = float(item.get("protein_100g") or item.get("p_100g") or 0)
+    f_100 = float(item.get("fat_100g") or item.get("f_100g") or 0)
+    c_100 = float(item.get("carbs_100g") or item.get("c_100g") or 0)
+
+    # Normalize short keys -> canonical keys
+    item["kcal_100g"] = round(kcal_100, 1)
+    item["protein_100g"] = round(p_100, 1)
+    item["fat_100g"] = round(f_100, 1)
+    item["carbs_100g"] = round(c_100, 1)
+
+    if grams > 0 and kcal_100 > 0:
+        factor = grams / 100.0
+        item["kcal"] = round(kcal_100 * factor, 1)
+        if p_100 > 0 or float(item.get("protein_g") or 0) == 0:
+            item["protein_g"] = round(p_100 * factor, 1)
+        if f_100 > 0 or float(item.get("fat_g") or 0) == 0:
+            item["fat_g"] = round(f_100 * factor, 1)
+        if c_100 > 0 or float(item.get("carbs_g") or 0) == 0:
+            item["carbs_g"] = round(c_100 * factor, 1)
+
+
 def normalize_and_check_math(draft: dict) -> list[str]:
-    """Deterministic portion recalculation + sanity checks before LLM audit."""
+    """Deterministic portion math + deduplication + anomaly detection (< 1 ms)."""
     flags: list[str] = []
 
-    for m_idx, meal in enumerate(draft.get("meals", [])):
-        title = str(meal.get("title") or "")
-        if _ASCII_WORD_RE.search(title) and not _CYRILLIC_RE.search(title):
-            flags.append(f"meal[{m_idx}].title не переведён на русский: '{title}'")
-        for i_idx, item in enumerate(meal.get("items") or []):
-            name = str(item.get("name") or "")
-            # Allow Latin brand names inside Russian titles (e.g. "Сидр Somersby", "Энергетик Red Bull"),
-            # flag only untranslated English-only entries (e.g. "CHICKEN BREAST")
-            if _ASCII_WORD_RE.search(name) and not _CYRILLIC_RE.search(name):
-                flags.append(f"meal[{m_idx}].items[{i_idx}].name не переведён на русский: '{name}'")
-            if name.isupper() and len(name) >= 4:
-                flags.append(f"meal[{m_idx}].items[{i_idx}].name в КАПСЛОКЕ: '{name}'")
+    # 1. Hard deduplication across deletes / updates / adds
+    delete_ids: set[str] = set()
+    clean_deletes: list[dict] = []
+    for d in draft.get("meal_deletes") or []:
+        mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
+        if mid and mid not in delete_ids:
+            delete_ids.add(mid)
+            clean_deletes.append(d if isinstance(d, dict) else {"id": mid, "title": "запись"})
+    draft["meal_deletes"] = clean_deletes
 
-            grams = float(item.get("grams") or 0)
-            kcal_100 = float(item.get("kcal_100g") or 0)
-            p_100 = float(item.get("protein_100g") or 0)
-            f_100 = float(item.get("fat_100g") or 0)
-            c_100 = float(item.get("carbs_100g") or 0)
+    updated_names: set[str] = set()
+    clean_updates: list[dict] = []
+    seen_upd_ids: set[str] = set()
+    for u in draft.get("meal_updates") or []:
+        if not isinstance(u, dict):
+            continue
+        uid = str(u.get("id") or "")
+        if not uid or uid in delete_ids or uid in seen_upd_ids:
+            continue
+        seen_upd_ids.add(uid)
+        for it in u.get("items") or []:
+            _recalc_item(it)
+            nm = str(it.get("name") or "").strip().lower()
+            if nm:
+                updated_names.add(nm)
+        t_low = str(u.get("title") or "").strip().lower()
+        if t_low:
+            updated_names.add(t_low)
+        clean_updates.append(u)
+    draft["meal_updates"] = clean_updates
 
-            # Deterministically compute exact portion values from per-100g when available
-            if grams > 0 and kcal_100 > 0:
-                factor = grams / 100.0
-                item["kcal"] = round(kcal_100 * factor, 1)
-                if p_100 > 0 or float(item.get("protein_g") or 0) == 0:
-                    item["protein_g"] = round(p_100 * factor, 1)
-                if f_100 > 0 or float(item.get("fat_g") or 0) == 0:
-                    item["fat_g"] = round(f_100 * factor, 1)
-                if c_100 > 0 or float(item.get("carbs_g") or 0) == 0:
-                    item["carbs_g"] = round(c_100 * factor, 1)
+    # Prevent creating a duplicate in `meals` when the exact same food is already in `meal_updates`
+    clean_meals: list[dict] = []
+    seen_add_keys: set[tuple[str, float]] = set()
+    for meal in draft.get("meals") or []:
+        if not isinstance(meal, dict):
+            continue
+        items = meal.get("items") or []
+        if not items:
+            continue
+        for it in items:
+            _recalc_item(it)
+        if len(items) == 1:
+            nm = str(items[0].get("name") or meal.get("title") or "").strip().lower()
+            grams = round(float(items[0].get("grams") or 0), 1)
+            if nm in updated_names or (nm, grams) in seen_add_keys:
+                continue
+            seen_add_keys.add((nm, grams))
+        clean_meals.append(meal)
+    draft["meals"] = clean_meals
 
-            kcal = float(item.get("kcal") or 0)
-            p = float(item.get("protein_g") or 0)
-            f = float(item.get("fat_g") or 0)
-            c = float(item.get("carbs_g") or 0)
+    # 2. Validate items in meals & meal_updates
+    for bucket_name in ("meals", "meal_updates"):
+        for m_idx, meal in enumerate(draft.get(bucket_name) or []):
+            title = str(meal.get("title") or "")
+            if _ASCII_WORD_RE.search(title) and not _CYRILLIC_RE.search(title):
+                flags.append(f"{bucket_name}[{m_idx}].title не переведён на русский: '{title}'")
+            for i_idx, item in enumerate(meal.get("items") or []):
+                name = str(item.get("name") or "")
+                if _ASCII_WORD_RE.search(name) and not _CYRILLIC_RE.search(name):
+                    flags.append(f"{bucket_name}[{m_idx}].items[{i_idx}].name не переведён на русский: '{name}'")
+                if name.isupper() and len(name) >= 4:
+                    flags.append(f"{bucket_name}[{m_idx}].items[{i_idx}].name в КАПСЛОКЕ: '{name}'")
 
-            if grams <= 0:
-                flags.append(f"'{name}': некорректный вес ({grams} г)")
-            if kcal < 0 or p < 0 or f < 0 or c < 0:
-                flags.append(f"'{name}': отрицательные КБЖУ")
+                grams = float(item.get("grams") or 0)
+                kcal = float(item.get("kcal") or 0)
+                p = float(item.get("protein_g") or 0)
+                f = float(item.get("fat_g") or 0)
+                c = float(item.get("carbs_g") or 0)
 
-            atwater = 4.0 * p + 9.0 * f + 4.0 * c
-            is_alcohol = bool(_ALCOHOL_RE.search(name))
-            if not is_alcohol and kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
-                flags.append(
-                    f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ ({atwater:.1f})"
-                )
+                if grams <= 0:
+                    flags.append(f"'{name}': некорректный вес ({grams} г)")
+                if kcal < 0 or p < 0 or f < 0 or c < 0:
+                    flags.append(f"'{name}': отрицательные КБЖУ")
 
-    for w_idx, wk in enumerate(draft.get("workouts", [])):
+                atwater = 4.0 * p + 9.0 * f + 4.0 * c
+                is_alcohol = bool(_ALCOHOL_RE.search(name))
+                if not is_alcohol and kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
+                    flags.append(f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ ({atwater:.1f})")
+
+    for w_idx, wk in enumerate(draft.get("workouts") or []):
         if float(wk.get("burned_kcal") or 0) <= 0:
             flags.append(f"workout[{w_idx}]: burned_kcal <= 0")
         if int(wk.get("duration_min") or 0) <= 0:
@@ -237,35 +289,55 @@ async def verify_final_response_layer3(
     draft: dict,
     trace: TraceRecorder | None = None,
 ) -> dict:
-    """Layer 3: Deterministic portion math + fast non-thinking LLM audit before DB persistence."""
+    """Layer 3: Instant deterministic validation + deduplication; calls fast LLM auditor ONLY if anomalies found."""
     t0 = time.monotonic()
     math_flags = normalize_and_check_math(draft)
 
+    summary_counts = {
+        "foods_add": len(draft.get("meals", [])),
+        "foods_update": len(draft.get("meal_updates", [])),
+        "foods_delete": len(draft.get("meal_deletes", [])),
+        "workouts": len(draft.get("workouts", [])),
+    }
+
+    # Fast path (< 1 ms): if deterministic checks & dedup found zero anomalies, approve immediately!
+    if not math_flags:
+        dur_ms = int((time.monotonic() - t0) * 1000)
+        if trace:
+            await trace.add_step(
+                "final_verify",
+                "Слой 3 · Финальная проверка (авто-ОК)",
+                status="ok",
+                duration_ms=dur_ms,
+                input_payload={"math_flags": [], "draft_summary": summary_counts},
+                output_payload={"approved": True, "mode": "deterministic_fast", "corrected_applied": False, "issues": []},
+            )
+        return draft
+
+    # Slow path (only when real anomalies detected): call fast non-thinking LLM fixer
     audit_payload = {
         k: draft.get(k)
         for k in (
             "entry_date",
-            "date_label",
             "meals",
             "workouts",
             "meal_updates",
             "meal_deletes",
             "workout_updates",
             "workout_deletes",
-            "assistant_note",
         )
     }
 
-    llm = _get_fast_llm(max_tokens=3072)
+    llm = _get_fast_llm(max_tokens=2048, timeout=30)
     try:
         user_msg = (
             f"Запрос пользователя: {normalized_text}\n"
-            f"Авто-проверки: {json.dumps(math_flags, ensure_ascii=False)}\n"
-            f"JSON-ответ:\n{json.dumps(audit_payload, ensure_ascii=False)}"
+            f"Найденные проблемы: {json.dumps(math_flags, ensure_ascii=False)}\n"
+            f"JSON:\n{json.dumps(audit_payload, ensure_ascii=False)}"
         )
         resp = await llm.ainvoke(
             [
-                SystemMessage(content=LAYER3_PROMPT),
+                SystemMessage(content=LAYER3_FIX_PROMPT),
                 HumanMessage(content=user_msg),
                 _NO_THINK_PREFILL,
             ]
@@ -273,8 +345,8 @@ async def verify_final_response_layer3(
         dur_ms = int((time.monotonic() - t0) * 1000)
         verdict = _extract_json(_content_to_str(resp.content))
 
-        approved = bool(verdict.get("approved", True))
-        issues = verdict.get("issues") if isinstance(verdict.get("issues"), list) else []
+        approved = bool(verdict.get("approved", False))
+        issues = verdict.get("issues") if isinstance(verdict.get("issues"), list) else math_flags
         corrected = verdict.get("corrected") if isinstance(verdict.get("corrected"), dict) else None
 
         final_result = draft
@@ -283,14 +355,12 @@ async def verify_final_response_layer3(
             merged = dict(draft)
             for key in (
                 "entry_date",
-                "date_label",
                 "meals",
                 "workouts",
                 "meal_updates",
                 "meal_deletes",
                 "workout_updates",
                 "workout_deletes",
-                "assistant_note",
             ):
                 if key in corrected and corrected[key] is not None:
                     merged[key] = corrected[key]
@@ -302,29 +372,21 @@ async def verify_final_response_layer3(
         if trace:
             await trace.add_step(
                 "final_verify",
-                "Слой 3 · Финальная проверка ответа",
-                status="ok" if (approved and not corrected_applied) else "warn",
+                "Слой 3 · Финальная проверка и исправление",
+                status="warn" if corrected_applied else "ok",
                 duration_ms=dur_ms,
-                input_payload={
-                    "math_flags": math_flags,
-                    "draft_summary": {
-                        "meals": len(draft.get("meals", [])),
-                        "workouts": len(draft.get("workouts", [])),
-                        "updates": len(draft.get("meal_updates", [])) + len(draft.get("workout_updates", [])),
-                        "deletes": len(draft.get("meal_deletes", [])) + len(draft.get("workout_deletes", [])),
-                    },
-                },
+                input_payload={"math_flags": math_flags, "draft_summary": summary_counts},
                 output_payload={
                     "approved": approved,
+                    "mode": "llm_audit",
                     "corrected_applied": corrected_applied,
                     "issues": issues,
-                    "corrected": corrected if corrected_applied else None,
                 },
             )
         return final_result
     except Exception as exc:
         dur_ms = int((time.monotonic() - t0) * 1000)
-        logger.warning("Layer 3 verification fallback due to error: %s", exc)
+        logger.warning("Layer 3 LLM fix fallback due to error: %s", exc)
         if trace:
             await trace.add_step(
                 "final_verify",

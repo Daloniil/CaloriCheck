@@ -14,14 +14,6 @@ interface DayEntriesListProps {
   onDeleteWorkout: (id: string) => void;
 }
 
-const MEAL_TYPE_LABELS: Record<string, string> = {
-  breakfast: 'Завтрак',
-  lunch: 'Обед',
-  dinner: 'Ужин',
-  snack: 'Перекус',
-  meal: 'Приём пищи',
-};
-
 function formatTimeOnly(iso: string): string {
   try {
     return new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }).format(new Date(iso));
@@ -254,57 +246,68 @@ export function DayEntriesList({
             }`}
           >
             <div className="overflow-hidden">
-              <ul role="list" className="space-y-2.5 p-3 pt-1 border-t border-border/60">
-                {meals.map((meal) => (
-                  <li key={meal.id}>
-                    <SwipeableCard
-                      onOpen={() => setDetail({ kind: 'meal', entry: meal })}
-                      onRequestDelete={() => setPendingDelete({ kind: 'meal', id: meal.id, title: meal.title })}
-                    >
-                      <Card className="p-3.5 space-y-2 bg-background hover:border-primary/35 transition-colors">
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="space-y-1.5 min-w-0">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Badge variant="default">{MEAL_TYPE_LABELS[meal.meal_type] || 'Еда'}</Badge>
-                              <span className="text-sm font-semibold text-foreground truncate">{meal.title}</span>
-                            </div>
-                            <div className="flex items-center gap-2.5 text-xs tabular-nums font-medium">
-                              <span className="text-primary">Б {Math.round(meal.protein_g)}г</span>
-                              <span className="text-warning">Ж {Math.round(meal.fat_g)}г</span>
-                              <span className="text-info">У {Math.round(meal.carbs_g)}г</span>
-                            </div>
-                          </div>
-
-                          <div className="flex items-center gap-1 shrink-0">
-                            <span className="text-sm font-bold tabular-nums text-foreground">
-                              {Math.round(meal.total_kcal)}{' '}
-                              <span className="text-[11px] font-normal text-muted-foreground">ккал</span>
-                            </span>
-                            <ChevronRight className="h-4 w-4 text-muted-foreground/70" />
-                          </div>
-                        </div>
-
-                        {meal.items.length > 0 && (
-                          <div className="border-t border-border/60 pt-2 space-y-1">
-                            {meal.items.slice(0, 3).map((it, idx) => (
-                              <div key={idx} className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
-                                <span className="truncate pr-2 text-secondary-foreground">
-                                  {it.name} <span className="text-muted-foreground">({Math.round(it.grams)} г)</span>
+              <ul role="list" className="space-y-2 p-3 pt-1 border-t border-border/60">
+                {meals.map((meal) => {
+                  const singleItem = meal.items.length === 1 ? meal.items[0] : null;
+                  const displayName = singleItem ? singleItem.name : meal.title;
+                  const displayGrams = singleItem ? Math.round(singleItem.grams) : null;
+                  return (
+                    <li key={meal.id}>
+                      <SwipeableCard
+                        onOpen={() => setDetail({ kind: 'meal', entry: meal })}
+                        onRequestDelete={() => setPendingDelete({ kind: 'meal', id: meal.id, title: displayName })}
+                      >
+                        <Card className="p-3.5 space-y-2 bg-background hover:border-primary/35 transition-colors">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex flex-wrap items-baseline gap-1.5">
+                                <span className="text-sm font-semibold text-foreground break-words">
+                                  {displayName}
                                 </span>
-                                <span className="shrink-0">{Math.round(it.kcal)} ккал</span>
+                                {displayGrams != null && displayGrams > 0 && (
+                                  <span className="text-xs text-muted-foreground tabular-nums shrink-0">
+                                    {displayGrams} г
+                                  </span>
+                                )}
                               </div>
-                            ))}
-                            {meal.items.length > 3 && (
-                              <p className="text-[11px] text-primary">
-                                + ещё {meal.items.length - 3} — нажми для деталей
-                              </p>
-                            )}
+                              <div className="flex items-center gap-2.5 text-xs tabular-nums font-medium">
+                                <span className="text-primary">Б {Math.round(meal.protein_g)}г</span>
+                                <span className="text-warning">Ж {Math.round(meal.fat_g)}г</span>
+                                <span className="text-info">У {Math.round(meal.carbs_g)}г</span>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1 shrink-0">
+                              <span className="text-sm font-bold tabular-nums text-foreground">
+                                {Math.round(meal.total_kcal)}{' '}
+                                <span className="text-[11px] font-normal text-muted-foreground">ккал</span>
+                              </span>
+                              <ChevronRight className="h-4 w-4 text-muted-foreground/70" />
+                            </div>
                           </div>
-                        )}
-                      </Card>
-                    </SwipeableCard>
-                  </li>
-                ))}
+
+                          {meal.items.length > 1 && (
+                            <div className="border-t border-border/60 pt-2 space-y-1">
+                              {meal.items.slice(0, 3).map((it, idx) => (
+                                <div key={idx} className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+                                  <span className="truncate pr-2 text-secondary-foreground">
+                                    {it.name} <span className="text-muted-foreground">({Math.round(it.grams)} г)</span>
+                                  </span>
+                                  <span className="shrink-0">{Math.round(it.kcal)} ккал</span>
+                                </div>
+                              ))}
+                              {meal.items.length > 3 && (
+                                <p className="text-[11px] text-primary">
+                                  + ещё {meal.items.length - 3} — нажми для деталей
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </Card>
+                      </SwipeableCard>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           </div>
@@ -393,9 +396,7 @@ export function DayEntriesList({
               <div className="flex items-start justify-between gap-2 border-b border-border px-4 py-3.5">
                 <div className="min-w-0">
                   <div className="flex items-center gap-2">
-                    {detail.kind === 'meal' ? (
-                      <Badge variant="default">{MEAL_TYPE_LABELS[detail.entry.meal_type] || 'Еда'}</Badge>
-                    ) : (
+                    {detail.kind === 'workout' && (
                       <Badge variant="warning">{detail.entry.category}</Badge>
                     )}
                     <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground tabular-nums">

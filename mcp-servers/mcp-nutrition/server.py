@@ -75,19 +75,25 @@ async def _search_open_food_facts(client: httpx.AsyncClient, query: str) -> list
         )
         if r.status_code != 200:
             return results
+        tokens = [t.lower() for t in query.split() if len(t) >= 3]
         for p in r.json().get("products", []):
             nutr = p.get("nutriments") or {}
             kcal = _safe_float(nutr.get("energy-kcal_100g") or nutr.get("energy-kcal"))
             if kcal <= 0:
                 continue
             name = (p.get("product_name_ru") or p.get("product_name") or "").strip()
+            brand = (p.get("brands") or "").strip()
             if not name:
+                continue
+            # Filter out completely unrelated OFF fallback items (e.g. "Fromage Blanc Nature" for cider)
+            haystack = f"{name} {brand}".lower()
+            if tokens and not any(tok[:4] in haystack for tok in tokens):
                 continue
             item = {
                 "source": "openfoodfacts",
                 "external_id": str(p.get("code") or name.lower()),
                 "name": name,
-                "brand": (p.get("brands") or "").strip(),
+                "brand": brand,
                 "kcal_per_100g": kcal,
                 "protein_100g": _safe_float(nutr.get("proteins_100g")),
                 "fat_100g": _safe_float(nutr.get("fat_100g")),

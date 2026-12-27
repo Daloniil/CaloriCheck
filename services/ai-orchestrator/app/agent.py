@@ -22,68 +22,38 @@ from app.telemetry import TraceRecorder
 logger = logging.getLogger("caloricheck.agent")
 MCP_ROOT = Path(__file__).resolve().parents[1] / "mcp-servers"
 
-SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог и фитнес-ассистент приложения CaloriCheck.
-Пользователь может:
-- ДОБАВЛЯТЬ еду и тренировки за любой день («сегодня», «вчера», «позавчера» и т.д.)
-- РЕДАКТИРОВАТЬ или УДАЛЯТЬ существующие записи.
+SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог CaloriCheck. В приложении НЕТ группировки в «завтрак/обед/ужин» — ведётся простой плоский список блюд/напитков и тренировок.
 
-ПРАВИЛА СКОРОСТИ И ТОЧНОСТИ:
-1. ДАТА: Точные даты «сегодня», «вчера», «позавчера» уже даны тебе в запросе пользователя! Вызывай `resolve_relative_date` ТОЛЬКО для сложных дат (например «в прошлый вторник» или «5 дней назад»). Для «сегодня/вчера/позавчера» НЕ вызывай тул даты.
-2. РЕДАКТИРОВАНИЕ/УДАЛЕНИЕ:
-   - Вызывай `get_diary_day(date=entry_date)` ТОЛЬКО если пользователь просит изменить, заменить или удалить существующую запись.
-   - Если удаляется 1 продукт из приёма пищи, в котором есть другие продукты — верни этот приём пищи в `meal_updates` с его `id` и оставшимися `items`. Если удаляется единственный продукт или весь приём пищи — добавь его `id` в `meal_deletes`.
-   - Если пользователь одновременно просит удалить/изменить старое И добавить новое — используй соответствующие поля (`meal_deletes`, `meal_updates`, `meals`) в одном JSON.
-3. ПОИСК ПРОДУКТОВ (СТРОГО ЗА 1 БАТЧ):
-   - Если в запросе несколько продуктов — вызови `search_food_nutrition(query=..., english_query=...)` ДЛЯ ВСЕХ продуктов СРАЗУ В ОДНОМ ШАГЕ (параллельно), МАКСИМУМ 1 РАЗ на продукт!
-   - НИКОГДА не повторяй поиск с синонимами, если продукт не найден — сразу используй точные справочные КБЖУ (`source: "custom"`).
-   - Для порции укажи `grams` и значения на 100 г (`kcal_100g`, `protein_100g`, `fat_100g`, `carbs_100g`), а также `kcal`, `protein_g`, `fat_g`, `carbs_g` (`значение_на_100г * grams / 100`).
-   - Для тренировки вызови `estimate_workout_calories`.
-4. ЯЗЫК НАЗВАНИЙ (ОБЯЗАТЕЛЬНО):
-   - ВСЕ поля `title` и `items[].name` ВСЕГДА пиши красиво на РУССКОМ языке (с заглавной буквы, без КАПСЛОКА и без английских слов из USDA).
-5. Верни ТОЛЬКО валидный JSON следующей структуры (пустые массивы оставляй `[]`):
+ПРАВИЛА СКОРОСТИ:
+1. ДАТА: «сегодня/вчера/позавчера» уже даны в запросе. НЕ вызывай тул даты для них.
+2. РЕДАКТИРОВАНИЕ/УДАЛЕНИЕ: вызови `get_diary_day(date=entry_date)` ровно 1 РАЗ, только если нужно изменить или удалить существующую запись.
+3. ПОИСК ПРОДУКТОВ: вызови `search_food_nutrition(query, english_query)` для ВСЕХ новых продуктов СРАЗУ ПАРАЛЛЕЛЬНО в одном шаге, МАКСИМУМ 1 РАЗ на продукт. Если не найдено — сразу используй стандартные КБЖУ (`source: "custom"`).
+4. ТРЕНИРОВКИ: вызови `estimate_workout_calories`.
+5. НАЗВАНИЯ: пиши на естественном русском языке (бренды на латинице внутри русского названия разрешены: «Сидр Somersby», «Энергетик Red Bull», «Кола Zero»).
+6. НЕ ДУБЛИРУЙ: если блюдо обновляется в `update` — НЕ добавляй его в `add`. Если запись в `delete` — НЕ добавляй её в `update`.
+
+Верни ТОЛЬКО компактный валидный JSON:
 {
   "entry_date": "YYYY-MM-DD",
-  "date_label": "Сегодня, 27 дек",
-  "meals": [
-    {
-      "meal_type": "breakfast | lunch | dinner | snack | meal",
-      "title": "Краткое название приёма пищи",
-      "items": [
-        {
-          "name": "Название продукта на русском",
-          "brand": "",
-          "source": "openfoodfacts | usda | custom",
-          "grams": 150,
-          "kcal": 247.5,
-          "protein_g": 46.5,
-          "fat_g": 5.4,
-          "carbs_g": 0.0,
-          "kcal_100g": 165.0,
-          "protein_100g": 31.0,
-          "fat_100g": 3.6,
-          "carbs_100g": 0.0
-        }
-      ]
-    }
+  "add": [
+    {"name": "Сидр Somersby", "grams": 500, "kcal_100g": 43, "p_100g": 0, "f_100g": 0, "c_100g": 4, "source": "custom"}
   ],
+  "update": [
+    {"id": "UUID-записи", "grams": 400}
+  ],
+  "delete": ["UUID-записи"],
   "workouts": [
-    {
-      "title": "Бег",
-      "category": "cardio | strength | hiit | sport | mobility | general",
-      "duration_min": 40,
-      "burned_kcal": 410.0,
-      "metadata": {"met": 8.5, "intensity": "moderate"}
-    }
+    {"title": "Бег", "category": "cardio", "duration_min": 45, "burned_kcal": 450}
   ],
-  "meal_updates": [],
-  "meal_deletes": [],
   "workout_updates": [],
-  "workout_deletes": [],
-  "assistant_note": "Краткий комментарий на русском (1 предложение)"
+  "workout_deletes": []
 }
+Примечание для `update`:
+- Если в старой записи было 1 блюдо и меняется вес/название — передай `{"id": "...", "grams": 400}` (или `name`, `kcal_100g`, `p_100g`, `f_100g`, `c_100g` если блюдо заменили).
+- Если в старой записи было несколько блюд (`items`) и нужно убрать/изменить часть — передай `{"id": "...", "items": [{"name": "...", "grams": 150, "kcal_100g": 165, "p_100g": 31, "f_100g": 3.6, "c_100g": 0}]}`.
 """
 
-_MONTHS_RU = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
+_NO_THINK_PREFILL = AIMessage(content="<think>\n\n</think>\n")
 
 
 class AgentState(TypedDict):
@@ -121,12 +91,117 @@ def _build_date_context(timezone: str) -> tuple[str, str]:
     today = now.strftime("%Y-%m-%d")
     yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
     day_before = (now - timedelta(days=2)).strftime("%Y-%m-%d")
-    label = f"Сегодня, {now.day} {_MONTHS_RU[now.month - 1]}"
     ctx = (
-        f"Текущее время: {now.strftime('%Y-%m-%d %H:%M')} ({timezone})\n"
-        f"сегодня = {today} ({label}), вчера = {yesterday}, позавчера = {day_before}"
+        f"Дата ({timezone}): сегодня = {today}, вчера = {yesterday}, позавчера = {day_before}"
     )
     return today, ctx
+
+
+def _to_item_dict(raw: dict) -> dict:
+    grams = float(raw.get("grams") or 100)
+    k100 = float(raw.get("kcal_100g") or 0)
+    p100 = float(raw.get("protein_100g") or raw.get("p_100g") or 0)
+    f100 = float(raw.get("fat_100g") or raw.get("f_100g") or 0)
+    c100 = float(raw.get("carbs_100g") or raw.get("c_100g") or 0)
+    factor = grams / 100.0
+    return {
+        "name": str(raw.get("name") or "Продукт").strip(),
+        "brand": str(raw.get("brand") or "").strip(),
+        "source": str(raw.get("source") or "custom"),
+        "grams": round(grams, 1),
+        "kcal": round(k100 * factor, 1) if k100 > 0 else round(float(raw.get("kcal") or 0), 1),
+        "protein_g": round(p100 * factor, 1) if k100 > 0 else round(float(raw.get("protein_g") or 0), 1),
+        "fat_g": round(f100 * factor, 1) if k100 > 0 else round(float(raw.get("fat_g") or 0), 1),
+        "carbs_g": round(c100 * factor, 1) if k100 > 0 else round(float(raw.get("carbs_g") or 0), 1),
+        "kcal_100g": round(k100, 1),
+        "protein_100g": round(p100, 1),
+        "fat_100g": round(f100, 1),
+        "carbs_100g": round(c100, 1),
+    }
+
+
+def _expand_compact_diff(raw: dict, diary_foods_by_id: dict[str, dict], today_iso: str, text: str) -> dict:
+    """Convert compact flat diff (add/update/delete) into diary-service payload format."""
+    # Support both new flat keys (add/update/delete) and legacy keys (meals/meal_updates/meal_deletes)
+    meals: list[dict] = []
+    for entry in raw.get("add") or []:
+        if not isinstance(entry, dict):
+            continue
+        item = _to_item_dict(entry)
+        meals.append(
+            {
+                "meal_type": "meal",
+                "title": item["name"],
+                "items": [item],
+            }
+        )
+    # Also flatten any legacy `meals` array into 1 food = 1 entry
+    for legacy_meal in raw.get("meals") or []:
+        if not isinstance(legacy_meal, dict):
+            continue
+        for it in legacy_meal.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            item = _to_item_dict(it)
+            meals.append(
+                {
+                    "meal_type": "meal",
+                    "title": item["name"],
+                    "items": [item],
+                }
+            )
+
+    meal_updates: list[dict] = []
+    for upd in (raw.get("update") or []) + (raw.get("meal_updates") or []):
+        if not isinstance(upd, dict):
+            continue
+        uid = str(upd.get("id") or "")
+        if not uid:
+            continue
+        existing = diary_foods_by_id.get(uid, {})
+        if isinstance(upd.get("items"), list) and len(upd["items"]) > 0:
+            items = [_to_item_dict(it) for it in upd["items"] if isinstance(it, dict)]
+            title = str(upd.get("title") or (items[0]["name"] if len(items) == 1 else existing.get("title") or "Еда"))
+            meal_updates.append({"id": uid, "meal_type": "meal", "title": title, "items": items})
+        else:
+            # Compact single-food update (e.g. {"id": "...", "grams": 400})
+            merged_item = {
+                "name": upd.get("name") or existing.get("name") or existing.get("title") or "Продукт",
+                "grams": upd.get("grams") if upd.get("grams") is not None else existing.get("grams", 100),
+                "kcal_100g": upd.get("kcal_100g") if upd.get("kcal_100g") is not None else existing.get("kcal_100g", 0),
+                "p_100g": upd.get("p_100g") if upd.get("p_100g") is not None else existing.get("p_100g", 0),
+                "f_100g": upd.get("f_100g") if upd.get("f_100g") is not None else existing.get("f_100g", 0),
+                "c_100g": upd.get("c_100g") if upd.get("c_100g") is not None else existing.get("c_100g", 0),
+                "kcal": upd.get("kcal") if upd.get("kcal") is not None else existing.get("kcal", 0),
+                "source": upd.get("source") or "custom",
+            }
+            # Fallback kcal_100g from existing kcal/grams if missing
+            if float(merged_item["kcal_100g"] or 0) <= 0 and float(existing.get("grams") or 0) > 0 and float(existing.get("kcal") or 0) > 0:
+                merged_item["kcal_100g"] = round(float(existing["kcal"]) * 100.0 / float(existing["grams"]), 1)
+            item = _to_item_dict(merged_item)
+            meal_updates.append({"id": uid, "meal_type": "meal", "title": item["name"], "items": [item]})
+
+    meal_deletes: list[dict] = []
+    for d in (raw.get("delete") or []) + (raw.get("meal_deletes") or []):
+        mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
+        if mid:
+            ex = diary_foods_by_id.get(mid, {})
+            title = (d.get("title") if isinstance(d, dict) else None) or ex.get("name") or ex.get("title") or "запись"
+            meal_deletes.append({"id": mid, "title": str(title)})
+
+    entry_date = str(raw.get("entry_date") or today_iso)
+    return {
+        "entry_date": entry_date,
+        "date_label": entry_date,
+        "meals": meals,
+        "workouts": raw.get("workouts") or [],
+        "meal_updates": meal_updates,
+        "meal_deletes": meal_deletes,
+        "workout_updates": raw.get("workout_updates") or [],
+        "workout_deletes": raw.get("workout_deletes") or [],
+        "assistant_note": "",
+        "transcript": text,
+    }
 
 
 async def run_nutrition_agent(
@@ -171,8 +246,6 @@ async def run_nutrition_agent(
     }
 
     async with MultiServerMCPClient(mcp_config) as client:
-        # Exclude calculate_portion so the LLM never wastes 30+ tool calls on simple arithmetic
-        # (portion math is deterministically computed in Python in < 0.1ms).
         tools = [t for t in client.get_tools() if t.name != "calculate_portion"]
         tools_by_name = {t.name: t for t in tools}
 
@@ -180,14 +253,16 @@ async def run_nutrition_agent(
             base_url=llm_base_url,
             api_key=llm_api_key,
             model=llm_model,
-            temperature=0.1,
-            timeout=55,
+            temperature=0.0,
+            timeout=45,
             max_retries=0,
         )
         llm = base_llm.bind_tools(tools)
 
         llm_turn = 0
         food_search_cache: dict[str, str] = {}
+        diary_day_cache: dict[str, str] = {}
+        diary_foods_by_id: dict[str, dict] = {}
         food_search_count = 0
         MAX_FOOD_SEARCHES = 16
 
@@ -196,23 +271,37 @@ async def run_nutrition_agent(
             llm_turn += 1
             if on_progress:
                 pct = min(75, 44 + (llm_turn - 1) * 14)
-                lbl = "Анализирую запрос…" if llm_turn == 1 else "Формирую итоговый расчёт…"
+                lbl = "Анализирую запрос…" if llm_turn == 1 else "Формирую запись…"
                 on_progress(pct, lbl)
+
             t0 = time.monotonic()
-            used_fallback = False
+            # Force fast non-thinking JSON synthesis once food searches or >= 2 tool rounds have finished
+            has_food_results = any(
+                isinstance(m, ToolMessage) and m.name in ("search_food_nutrition", "estimate_workout_calories")
+                for m in state["messages"]
+            )
+            force_fast_json = has_food_results or llm_turn >= 3
+            used_fast_json = False
+
             try:
-                resp = await llm.ainvoke(state["messages"])
+                if force_fast_json:
+                    used_fast_json = True
+                    fast_msgs = list(state["messages"]) + [
+                        HumanMessage(content="Все данные собраны. Верни ТОЛЬКО компактный JSON (add/update/delete/workouts)."),
+                        _NO_THINK_PREFILL,
+                    ]
+                    resp = await base_llm.ainvoke(fast_msgs)
+                else:
+                    resp = await llm.ainvoke(state["messages"])
             except Exception as exc:
-                # If Qwen enters a long <think> loop and times out, immediately recover with a fast non-thinking final JSON call
-                logger.warning("LLM turn #%d failed (%s); falling back to fast non-thinking JSON completion", llm_turn, exc)
-                used_fallback = True
+                logger.warning("LLM turn #%d failed (%s); fast non-thinking recovery", llm_turn, exc)
+                used_fast_json = True
                 fallback_msgs = list(state["messages"]) + [
-                    HumanMessage(
-                        content="Все нужные данные уже собраны. Не вызывай больше инструменты — сразу верни финальный валидный JSON по схеме."
-                    ),
-                    AIMessage(content="<think>\n\n</think>\n"),
+                    HumanMessage(content="Сразу верни компактный валидный JSON (add/update/delete/workouts) без вызова инструментов."),
+                    _NO_THINK_PREFILL,
                 ]
                 resp = await base_llm.ainvoke(fallback_msgs)
+
             dur_ms = int((time.monotonic() - t0) * 1000)
 
             if trace:
@@ -220,13 +309,12 @@ async def run_nutrition_agent(
                 content_str = _content_to_str(resp.content)
                 await trace.add_step(
                     "llm_call",
-                    f"LLM шаг #{llm_turn} ({llm_model})" + (" [fast-recovery]" if used_fallback else ""),
-                    status="warn" if used_fallback else "ok",
+                    f"LLM шаг #{llm_turn}" + (" (быстрый JSON)" if used_fast_json else f" ({llm_model})"),
+                    status="ok",
                     duration_ms=dur_ms,
                     input_payload={
                         "message_count": len(state["messages"]),
-                        "model": llm_model,
-                        "used_fallback": used_fallback,
+                        "fast_json": used_fast_json,
                     },
                     output_payload={
                         "tool_calls": [
@@ -253,23 +341,27 @@ async def run_nutrition_agent(
                     {"name": name, "args": args, "status": "error", "dur_ms": 0, "error": err_msg},
                 )
 
-            # Deduplicate & cap food nutrition lookups so the LLM cannot loop
+            # Hard cache get_diary_day so the model never wastes time re-reading the same day
+            if name == "get_diary_day":
+                dkey = str(args.get("date") or today_iso)
+                if dkey in diary_day_cache:
+                    return (
+                        ToolMessage(content=diary_day_cache[dkey], tool_call_id=tc_id, name=name),
+                        {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
+                    )
+
             if name == "search_food_nutrition":
                 cache_key = (
                     f"{str(args.get('query', '')).strip().lower()}|"
                     f"{str(args.get('english_query', '')).strip().lower()}"
                 )
                 if cache_key in food_search_cache:
-                    cached_out = food_search_cache[cache_key]
                     return (
-                        ToolMessage(content=cached_out, tool_call_id=tc_id, name=name),
+                        ToolMessage(content=food_search_cache[cache_key], tool_call_id=tc_id, name=name),
                         {"name": name, "args": args, "status": "ok", "dur_ms": 0, "out": {"cached": True}},
                     )
                 if food_search_count >= MAX_FOOD_SEARCHES:
-                    limit_out = json.dumps(
-                        {"items": [], "note": "Лимит поисков исчерпан, используй стандартные справочные КБЖУ (source: custom)."},
-                        ensure_ascii=False,
-                    )
+                    limit_out = json.dumps({"items": [], "note": "Используй стандартные КБЖУ (source: custom)."}, ensure_ascii=False)
                     return (
                         ToolMessage(content=limit_out, tool_call_id=tc_id, name=name),
                         {"name": name, "args": args, "status": "warn", "dur_ms": 0, "out": {"limit_reached": True}},
@@ -280,12 +372,25 @@ async def run_nutrition_agent(
                 raw_out = await tool.ainvoke(args)
                 dur_ms = int((time.monotonic() - t0) * 1000)
                 out_str = _content_to_str(raw_out)
+
+                if name == "get_diary_day":
+                    dkey = str(args.get("date") or today_iso)
+                    diary_day_cache[dkey] = out_str
+                    try:
+                        parsed_day = json.loads(out_str)
+                        for f in parsed_day.get("foods") or []:
+                            if isinstance(f, dict) and f.get("id"):
+                                diary_foods_by_id[str(f["id"])] = f
+                    except Exception:
+                        pass
+
                 if name == "search_food_nutrition":
                     cache_key = (
                         f"{str(args.get('query', '')).strip().lower()}|"
                         f"{str(args.get('english_query', '')).strip().lower()}"
                     )
                     food_search_cache[cache_key] = out_str
+
                 try:
                     parsed_out = json.loads(out_str)
                 except Exception:
@@ -319,7 +424,6 @@ async def run_nutrition_agent(
                 else:
                     on_progress(52, "Выполняю инструменты…")
 
-            # Run ALL tool calls in this turn IN PARALLEL
             results = await asyncio.gather(*(_execute_single_tool(tc) for tc in tool_calls))
             out_messages: list[BaseMessage] = []
 
@@ -340,7 +444,7 @@ async def run_nutrition_agent(
 
         def should_continue(state: AgentState):
             last = state["messages"][-1]
-            if getattr(last, "tool_calls", None) and llm_turn < 6:
+            if getattr(last, "tool_calls", None) and llm_turn < 4:
                 return "tools"
             return END
 
@@ -355,7 +459,7 @@ async def run_nutrition_agent(
         user_prompt = (
             f"{date_ctx}\n"
             f"Вес пользователя: {weight_kg} кг\n"
-            f"Запрос пользователя: {text}"
+            f"Запрос: {text}"
         )
 
         result = await app.ainvoke(
@@ -365,22 +469,23 @@ async def run_nutrition_agent(
                     HumanMessage(content=user_prompt),
                 ]
             },
-            config={"recursion_limit": 14},
+            config={"recursion_limit": 10},
         )
 
         final_content = _content_to_str(result["messages"][-1].content)
 
         try:
-            parsed = _extract_json(final_content)
+            raw_parsed = _extract_json(final_content)
+            parsed = _expand_compact_diff(raw_parsed, diary_foods_by_id, today_iso, text)
             normalize_and_check_math(parsed)
             if on_progress:
                 on_progress(78, "Формирую запись…")
             if trace:
                 await trace.add_step(
                     "llm_parse",
-                    "Структурированный ответ LLM",
+                    "Компактный дифф LLM",
                     status="ok",
-                    output_payload=parsed,
+                    output_payload=raw_parsed,
                 )
         except Exception as exc:
             logger.warning("JSON extraction failed (%s). Raw output: %s", exc, final_content[:500])
@@ -394,7 +499,7 @@ async def run_nutrition_agent(
                 )
             parsed = {
                 "entry_date": today_iso,
-                "date_label": "Сегодня",
+                "date_label": today_iso,
                 "meals": [],
                 "workouts": [],
                 "meal_updates": [],
@@ -402,17 +507,7 @@ async def run_nutrition_agent(
                 "workout_updates": [],
                 "workout_deletes": [],
                 "assistant_note": "Не удалось структурировать ответ модели. Попробуй переформулировать.",
-                "raw_model_output": final_content,
+                "transcript": text,
             }
 
-        parsed.setdefault("meals", [])
-        parsed.setdefault("workouts", [])
-        parsed.setdefault("meal_updates", [])
-        parsed.setdefault("meal_deletes", [])
-        parsed.setdefault("workout_updates", [])
-        parsed.setdefault("workout_deletes", [])
-        parsed.setdefault("entry_date", today_iso)
-        parsed.setdefault("date_label", parsed["entry_date"])
-        parsed.setdefault("assistant_note", "")
-        parsed["transcript"] = text
         return parsed
