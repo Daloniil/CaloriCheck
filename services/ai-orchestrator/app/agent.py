@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Annotated, Callable, TypedDict
 from zoneinfo import ZoneInfo
 
-from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
@@ -29,7 +29,10 @@ SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог и фит
 
 ПРАВИЛА СКОРОСТИ И ТОЧНОСТИ:
 1. ДАТА: Точные даты «сегодня», «вчера», «позавчера» уже даны тебе в запросе пользователя! Вызывай `resolve_relative_date` ТОЛЬКО для сложных дат (например «в прошлый вторник» или «5 дней назад»). Для «сегодня/вчера/позавчера» НЕ вызывай тул даты.
-2. РЕДАКТИРОВАНИЕ/УДАЛЕНИЕ: Вызывай `get_diary_day(date=entry_date)` ТОЛЬКО если пользователь просит изменить или удалить существующую запись.
+2. РЕДАКТИРОВАНИЕ/УДАЛЕНИЕ:
+   - Вызывай `get_diary_day(date=entry_date)` ТОЛЬКО если пользователь просит изменить, заменить или удалить существующую запись.
+   - Если удаляется 1 продукт из приёма пищи, в котором есть другие продукты — верни этот приём пищи в `meal_updates` с его `id` и оставшимися `items`. Если удаляется единственный продукт или весь приём пищи — добавь его `id` в `meal_deletes`.
+   - Если пользователь одновременно просит удалить/изменить старое И добавить новое — используй соответствующие поля (`meal_deletes`, `meal_updates`, `meals`) в одном JSON.
 3. ПОИСК ПРОДУКТОВ (СТРОГО ЗА 1 БАТЧ):
    - Если в запросе несколько продуктов — вызови `search_food_nutrition(query=..., english_query=...)` ДЛЯ ВСЕХ продуктов СРАЗУ В ОДНОМ ШАГЕ (параллельно), МАКСИМУМ 1 РАЗ на продукт!
    - НИКОГДА не повторяй поиск с синонимами, если продукт не найден — сразу используй точные справочные КБЖУ (`source: "custom"`).
@@ -173,14 +176,15 @@ async def run_nutrition_agent(
         tools = [t for t in client.get_tools() if t.name != "calculate_portion"]
         tools_by_name = {t.name: t for t in tools}
 
-        llm = ChatOpenAI(
+        base_llm = ChatOpenAI(
             base_url=llm_base_url,
             api_key=llm_api_key,
             model=llm_model,
             temperature=0.1,
-            timeout=120,
+            timeout=55,
             max_retries=0,
-        ).bind_tools(tools)
+        )
+        llm = base_llm.bind_tools(tools)
 
         llm_turn = 0
         food_search_cache: dict[str, str] = {}
@@ -195,7 +199,20 @@ async def run_nutrition_agent(
                 lbl = "Анализирую запрос…" if llm_turn == 1 else "Формирую итоговый расчёт…"
                 on_progress(pct, lbl)
             t0 = time.monotonic()
-            resp = await llm.ainvoke(state["messages"])
+            used_fallback = False
+            try:
+                resp = await llm.ainvoke(state["messages"])
+            except Exception as exc:
+                # If Qwen enters a long <think> loop and times out, immediately recover with a fast non-thinking final JSON call
+                logger.warning("LLM turn #%d failed (%s); falling back to fast non-thinking JSON completion", llm_turn, exc)
+                used_fallback = True
+                fallback_msgs = list(state["messages"]) + [
+                    HumanMessage(
+                        content="Все нужные данные уже собраны. Не вызывай больше инструменты — сразу верни финальный валидный JSON по схеме."
+                    ),
+                    AIMessage(content="<think>\n\n</think>\n"),
+                ]
+                resp = await base_llm.ainvoke(fallback_msgs)
             dur_ms = int((time.monotonic() - t0) * 1000)
 
             if trace:
@@ -203,11 +220,13 @@ async def run_nutrition_agent(
                 content_str = _content_to_str(resp.content)
                 await trace.add_step(
                     "llm_call",
-                    f"LLM шаг #{llm_turn} ({llm_model})",
+                    f"LLM шаг #{llm_turn} ({llm_model})" + (" [fast-recovery]" if used_fallback else ""),
+                    status="warn" if used_fallback else "ok",
                     duration_ms=dur_ms,
                     input_payload={
                         "message_count": len(state["messages"]),
                         "model": llm_model,
+                        "used_fallback": used_fallback,
                     },
                     output_payload={
                         "tool_calls": [

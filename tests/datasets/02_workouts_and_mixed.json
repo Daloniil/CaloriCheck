@@ -1,0 +1,48 @@
+{
+  "suite": "02_workouts_and_mixed",
+  "description": "Тренировки (кардио, силовые) и комбинированные запросы еда + тренировка",
+  "cases": [
+    {
+      "id": "workout_cardio_today",
+      "name": "Кардио тренировка сегодня",
+      "input": "Сегодня бегал 45 минут в среднем темпе",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "date_offset_days": 0,
+        "min_workouts": 1,
+        "burned_min": 250,
+        "burned_max": 750
+      }
+    },
+    {
+      "id": "workout_strength_yesterday",
+      "name": "Силовая тренировка вчера",
+      "input": "Вчера была силовая тренировка в тренажёрном зале 1 час",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 90,
+      "expect": {
+        "applied": true,
+        "date_offset_days": -1,
+        "min_workouts": 1,
+        "burned_min": 250,
+        "burned_max": 800
+      }
+    },
+    {
+      "id": "workout_plus_meal",
+      "name": "Тренировка + еда в одном сообщении",
+      "input": "Сегодня плавал 40 минут в бассейне, а после тренировки съел творог 5% 200 грамм и одно яблоко 150 грамм",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "date_offset_days": 0,
+        "min_meals": 1,
+        "min_items": 2,
+        "min_workouts": 1
+      }
+    }
+  ]
+}

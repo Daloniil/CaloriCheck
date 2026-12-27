@@ -52,9 +52,11 @@ def _build_summary(parsed: dict) -> str:
     for u in parsed.get("workout_updates", []):
         parts.append(f"Обновлено: {u.get('title', 'тренировка')}")
     for d in parsed.get("meal_deletes", []):
-        parts.append(f"Удалено: {d.get('title', 'запись')}")
+        title = d.get("title", "запись") if isinstance(d, dict) else "запись"
+        parts.append(f"Удалено: {title}")
     for d in parsed.get("workout_deletes", []):
-        parts.append(f"Удалено: {d.get('title', 'тренировка')}")
+        title = d.get("title", "тренировка") if isinstance(d, dict) else "тренировка"
+        parts.append(f"Удалено: {title}")
     return " · ".join(parts)
 
 
@@ -137,7 +139,7 @@ async def _apply_to_diary_and_notify(
                 applied_count += 1
 
         for d in parsed.get("meal_deletes", []):
-            mid = d.get("id")
+            mid = d.get("id") if isinstance(d, dict) else (d if isinstance(d, str) else "")
             if mid:
                 r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/meals/{mid}", headers=headers)
                 actions_log.append({"action": "delete_meal", "id": mid, "status": r.status_code})
@@ -164,7 +166,7 @@ async def _apply_to_diary_and_notify(
                 applied_count += 1
 
         for wd in parsed.get("workout_deletes", []):
-            wid = wd.get("id")
+            wid = wd.get("id") if isinstance(wd, dict) else (wd if isinstance(wd, str) else "")
             if wid:
                 r = await client.delete(f"{DIARY_SERVICE_URL}/api/diary/workouts/{wid}", headers=headers)
                 actions_log.append({"action": "delete_workout", "id": wid, "status": r.status_code})

@@ -1,0 +1,40 @@
+{
+  "suite": "04_whisper_noise_and_edge",
+  "description": "Фонетические опечатки Whisper, шум и нерелевантные запросы",
+  "cases": [
+    {
+      "id": "whisper_phonetic_typos",
+      "name": "Фонетические искажения Whisper (приветки, листья в норе, рыбул)",
+      "input": "Короче сегодня съел приветки 250 грамм, две пачки листья в норе и выпил один рыбул",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "min_meals": 1,
+        "min_items": 3
+      }
+    },
+    {
+      "id": "noise_filler_only",
+      "name": "Только шум / междометия — Слой 1 должен отклонить быстро",
+      "input": "эээ... ну... кхм...",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": false,
+        "max_duration_s": 15
+      }
+    },
+    {
+      "id": "offtopic_weather",
+      "name": "Нерелевантный запрос (погода) — Слой 1 должен отклонить",
+      "input": "Какая завтра погода в Лиссабоне?",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": false,
+        "max_duration_s": 15
+      }
+    }
+  ]
+}

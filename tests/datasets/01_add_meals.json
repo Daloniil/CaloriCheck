@@ -1,0 +1,66 @@
+{
+  "suite": "01_add_meals",
+  "description": "Добавление приёмов пищи: от простого продукта до тяжёлого 12-продуктового дня и относительных дат",
+  "cases": [
+    {
+      "id": "meal_simple_single",
+      "name": "Одиночный простой продукт",
+      "input": "Сегодня съел банан 120 грамм",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "date_offset_days": 0,
+        "min_meals": 1,
+        "min_items": 1,
+        "kcal_min": 80,
+        "kcal_max": 150
+      }
+    },
+    {
+      "id": "meal_multi_with_brand",
+      "name": "Комплексный обед с брендовым напитком",
+      "input": "На обед сегодня съел борщ 300 г, куриную грудку 180 г, кусок черного хлеба 40 г и выпил банку колы зеро 330 мл",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "date_offset_days": 0,
+        "min_meals": 1,
+        "min_items": 4,
+        "kcal_min": 400,
+        "kcal_max": 850
+      }
+    },
+    {
+      "id": "meal_yesterday_relative",
+      "name": "Относительная дата — вчера",
+      "input": "Вчера на ужин съел запечённый лосось 200 грамм и свежий огурец 150 грамм",
+      "timezone": "Europe/Kyiv",
+      "weight_kg": 80,
+      "expect": {
+        "applied": true,
+        "date_offset_days": -1,
+        "min_meals": 1,
+        "min_items": 2,
+        "kcal_min": 320,
+        "kcal_max": 600
+      }
+    },
+    {
+      "id": "meal_heavy_12_items_user_prompt",
+      "name": "Тяжёлый 12-продуктовый промпт пользователя с алкоголем и опечатками Whisper",
+      "input": "Привет, короче, смотри, я сегодня поел оливье, курицу запеченную и запеченный картофель. Также выпил стакан молока, съел сегодня рамён свиной, порцию, ещё съел это, как его. 250 грамм креветок, выпил бутылку самрсбе, что ещё я сегодня съел. Две пачки листья в норе я съел и выпил один рыбул с сахаром. А, ещё я сегодня съел порцию хамона и бокал вина зелёного. И ещё я съел порцию сашими. Вроде бы всё.",
+      "timezone": "Europe/Lisbon",
+      "weight_kg": 110,
+      "expect": {
+        "applied": true,
+        "date_offset_days": 0,
+        "min_meals": 1,
+        "min_items": 10,
+        "kcal_min": 1400,
+        "kcal_max": 3800
+      }
+    }
+  ]
+}
