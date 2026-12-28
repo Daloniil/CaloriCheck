@@ -22,7 +22,7 @@ services:
     build:
       context: ./services/auth-service
       dockerfile: Dockerfile
-    container_name: caloricheck-auth
+    container_name: caloricheck-auth-service
     restart: unless-stopped
     environment:
       PORT: 8081
@@ -44,7 +44,7 @@ services:
     build:
       context: ./services/diary-service
       dockerfile: Dockerfile
-    container_name: caloricheck-diary
+    container_name: caloricheck-diary-service
     restart: unless-stopped
     environment:
       PORT: 8082
@@ -66,7 +66,7 @@ services:
     build:
       context: .
       dockerfile: services/ai-orchestrator/Dockerfile
-    container_name: caloricheck-ai
+    container_name: caloricheck-ai-service
     restart: unless-stopped
     environment:
       PORT: 8083
@@ -95,7 +95,7 @@ services:
     build:
       context: ./services/api-gateway
       dockerfile: Dockerfile
-    container_name: caloricheck-gateway
+    container_name: caloricheck-api-gateway
     restart: unless-stopped
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8088}:8080"
@@ -129,7 +129,7 @@ services:
     build:
       context: ./admin-frontend
       dockerfile: Dockerfile
-    container_name: caloricheck-admin
+    container_name: caloricheck-admin-frontend
     restart: unless-stopped
     ports:
       - "127.0.0.1:${ADMIN_PORT:-8089}:80"
@@ -138,7 +138,7 @@ services:
 
   tunnel:
     image: cloudflare/cloudflared:latest
-    container_name: caloricheck-tunnel
+    container_name: caloricheck-cloudflare-tunnel
     restart: unless-stopped
     environment:
       TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
@@ -148,7 +148,7 @@ services:
 
   pg-backup:
     image: postgres:16-alpine
-    container_name: caloricheck-pg-backup
+    container_name: caloricheck-postgres-backup
     restart: unless-stopped
     environment:
       PGHOST: postgres

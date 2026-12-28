@@ -9,6 +9,6 @@ Standalone **local-only** React + TypeScript observability and LLM tracing dashb
 - **System Health:** Live health probes and 24-hour metrics.
 
 ## Build & Hosting
-- Built with Vite (`base: '/'`) and served by Nginx inside `caloricheck-admin` container on `127.0.0.1:8089:80`.
+- Built with Vite (`base: '/'`) and served by Nginx inside `caloricheck-admin-frontend` container on `127.0.0.1:8089:80`.
 - Nginx proxies `/api/admin/*` directly to `http://diary-service:8082` inside the private Docker network.
 - Authenticates via `POST /api/admin/login` with dedicated `ADMIN_USERNAME` / `ADMIN_PASSWORD`.
