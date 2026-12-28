@@ -1,30 +1,20 @@
-import os
-import httpx
-from mcp.server.fastmcp import FastMCP
-
-mcp = FastMCP("mcp-diary")
-
-DIARY_SERVICE_URL = os.getenv("DIARY_SERVICE_URL", "http://diary-service:8082")
-USER_ID = os.getenv("CALORICHECK_USER_ID", "")
+import json
+from app.client import DIARY_SERVICE_URL, http_client
 
 
-@mcp.tool()
-async def get_diary_day(date: str) -> dict:
-    """Fetch a compact list of the user's existing foods and workouts (with exact UUID `id`) for YYYY-MM-DD.
-    Call this ONLY once when editing or deleting existing entries."""
-    if not USER_ID:
-        return {"error": "missing user context", "foods": [], "workouts": []}
-
-    async with httpx.AsyncClient() as client:
-        r = await client.get(
-            f"{DIARY_SERVICE_URL}/api/diary/day",
-            params={"date": date},
-            headers={"X-User-ID": USER_ID},
-            timeout=5.0,
-        )
-        if r.status_code != 200:
-            return {"error": f"diary-service returned {r.status_code}", "foods": [], "workouts": []}
-        data = r.json()
+async def get_diary_day_impl(date: str, user_id: str) -> str:
+    """Fetch a compact list of the user's existing foods and workouts (with exact UUID `id`) for YYYY-MM-DD."""
+    if not user_id:
+        return json.dumps({"error": "missing user context", "foods": [], "workouts": []})
+    r = await http_client.get(
+        f"{DIARY_SERVICE_URL}/api/diary/day",
+        params={"date": date},
+        headers={"X-User-ID": user_id},
+        timeout=4.0,
+    )
+    if r.status_code != 200:
+        return json.dumps({"error": f"diary-service returned {r.status_code}", "foods": [], "workouts": []})
+    data = r.json()
 
     foods = []
     for m in data.get("meals", []):
@@ -69,9 +59,4 @@ async def get_diary_day(date: str) -> dict:
         }
         for w in data.get("workouts", [])
     ]
-
-    return {"date": date, "foods": foods, "workouts": workouts}
-
-
-if __name__ == "__main__":
-    mcp.run()
+    return json.dumps({"date": date, "foods": foods, "workouts": workouts}, ensure_ascii=False)

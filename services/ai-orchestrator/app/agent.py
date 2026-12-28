@@ -13,9 +13,9 @@ from langchain_openai import ChatOpenAI
 from langgraph.graph import END, StateGraph
 from langgraph.graph.message import add_messages
 
+from app.mcp_client import load_mcp_agent_tools
 from app.pipeline import normalize_and_check_math
 from app.telemetry import TraceRecorder
-from app.tools_local import build_agent_tools
 
 logger = logging.getLogger("caloricheck.agent")
 
@@ -239,8 +239,8 @@ async def run_nutrition_agent(
     llm_model = os.getenv("LLM_MODEL", "qwen3.5-35b-a3b")
     today_iso, date_ctx = _build_date_context(timezone)
 
-    # Zero-overhead in-process async tools (replaces spawning 4 stdio Python subprocesses per request)
-    tools = build_agent_tools(user_id)
+    # Load tools over Streamable HTTP from standalone caloricheck-mcp-service
+    tools = await load_mcp_agent_tools(user_id)
     tools_by_name = {t.name: t for t in tools}
 
     base_llm = ChatOpenAI(

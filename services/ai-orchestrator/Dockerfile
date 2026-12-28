@@ -6,7 +6,6 @@ WORKDIR /app
 COPY services/ai-orchestrator/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-COPY mcp-servers /app/mcp-servers
 COPY services/ai-orchestrator/app /app/app
 
 EXPOSE 8083

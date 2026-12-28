@@ -53,11 +53,30 @@ services:
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-27-r1}
+      MCP_SERVICE_URL: http://mcp-service:8084
     depends_on:
       postgres:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+
+  mcp-service:
+    build:
+      context: ./services/mcp-service
+      dockerfile: Dockerfile
+    container_name: caloricheck-mcp-service
+    restart: unless-stopped
+    environment:
+      DIARY_SERVICE_URL: http://diary-service:8082
+      OFF_USER_AGENT: ${OFF_USER_AGENT:-CaloriCheck/1.0 (local-selfhosted)}
+      USDA_API_KEY: ${USDA_API_KEY:-DEMO_KEY}
+    depends_on:
+      - diary-service
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8084/health', timeout=3)\""]
       interval: 15s
       timeout: 3s
       retries: 3
@@ -76,15 +95,15 @@ services:
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
-      OFF_USER_AGENT: ${OFF_USER_AGENT:-CaloriCheck/1.0 (local-selfhosted)}
-      USDA_API_KEY: ${USDA_API_KEY:-DEMO_KEY}
       DIARY_SERVICE_URL: http://diary-service:8082
+      MCP_SERVICE_URL: http://mcp-service:8084/mcp
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - whisper-cache:/root/.cache/huggingface
     depends_on:
       - diary-service
+      - mcp-service
     healthcheck:
       test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8083/health', timeout=3)\""]
       interval: 20s

@@ -370,6 +370,10 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	if aiURL == "" {
 		aiURL = "http://ai-orchestrator:8083"
 	}
+	mcpURL := os.Getenv("MCP_SERVICE_URL")
+	if mcpURL == "" {
+		mcpURL = "http://mcp-service:8084"
+	}
 
 	pgStart := time.Now()
 	pgStatus := "up"
@@ -384,6 +388,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		{Name: "postgres", Status: pgStatus, LatencyMs: pgLat, Detail: pgDetail},
 		{Name: "diary-service", Status: "up", LatencyMs: 1},
 		probeHTTPService("auth-service", authURL+"/health"),
+		probeHTTPService("mcp-service", mcpURL+"/health"),
 		probeHTTPService("ai-orchestrator", aiURL+"/health"),
 	}
 
