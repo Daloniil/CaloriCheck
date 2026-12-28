@@ -221,9 +221,10 @@ def normalize_and_check_math(draft: dict) -> list[str]:
         clean_updates.append(u)
     draft["meal_updates"] = clean_updates
 
-    # Prevent creating a duplicate in `meals` when the exact same food is already in `meal_updates`
+    # Prevent creating a duplicate in `meals` on the SAME date when the exact same food is already updated/added
+    root_date = str(draft.get("entry_date") or "")
     clean_meals: list[dict] = []
-    seen_add_keys: set[tuple[str, float]] = set()
+    seen_add_keys: set[tuple[str, str, float]] = set()
     for meal in draft.get("meals") or []:
         if not isinstance(meal, dict):
             continue
@@ -233,11 +234,12 @@ def normalize_and_check_math(draft: dict) -> list[str]:
         for it in items:
             _recalc_item(it)
         if len(items) == 1:
+            m_date = str(meal.get("entry_date") or root_date)
             nm = str(items[0].get("name") or meal.get("title") or "").strip().lower()
             grams = round(float(items[0].get("grams") or 0), 1)
-            if nm in updated_names or (nm, grams) in seen_add_keys:
+            if (m_date == root_date and nm in updated_names) or (m_date, nm, grams) in seen_add_keys:
                 continue
-            seen_add_keys.add((nm, grams))
+            seen_add_keys.add((m_date, nm, grams))
         clean_meals.append(meal)
     draft["meals"] = clean_meals
 
@@ -265,6 +267,11 @@ def normalize_and_check_math(draft: dict) -> list[str]:
                 elif grams <= 10 and not _SMALL_WEIGHT_OK_RE.search(name):
                     flags.append(
                         f"'{name}': подозрительно маленький вес ({grams:.0f} г) — вероятно, перепутаны штуки с граммами, переведи в реальный вес в граммах"
+                    )
+                kcal_100 = float(item.get("kcal_100g") or 0)
+                if kcal_100 > 900:
+                    flags.append(
+                        f"'{name}': нереалистично высокая калорийность {kcal_100:.0f} ккал/100г (максимум для еды 900, возможно кДж вместо ккал)"
                     )
                 if kcal < 0 or p < 0 or f < 0 or c < 0:
                     flags.append(f"'{name}': отрицательные КБЖУ")

@@ -132,11 +132,12 @@ async def _apply_to_diary_and_notify(
     tasks = []
 
     async def _do_create_meal(meal: dict):
+        m_date = str(meal.get("entry_date") or entry_date)
         r = await client.post(
             f"{DIARY_SERVICE_URL}/api/diary/meals",
             headers=headers,
             json={
-                "entry_date": entry_date,
+                "entry_date": m_date,
                 "meal_type": meal.get("meal_type") or "meal",
                 "title": meal.get("title") or "",
                 "items": meal.get("items") or [],
@@ -146,14 +147,15 @@ async def _apply_to_diary_and_notify(
         ok = r.status_code in (200, 201)
         if not ok:
             logger.error("Failed to create meal: %s %s", r.status_code, r.text)
-        return ok, {"action": "create_meal", "title": meal.get("title"), "status": r.status_code}
+        return ok, {"action": "create_meal", "date": m_date, "title": meal.get("title"), "status": r.status_code}
 
     async def _do_create_workout(wk: dict):
+        w_date = str(wk.get("entry_date") or entry_date)
         r = await client.post(
             f"{DIARY_SERVICE_URL}/api/diary/workouts",
             headers=headers,
             json={
-                "entry_date": entry_date,
+                "entry_date": w_date,
                 "title": wk.get("title") or "Тренировка",
                 "category": wk.get("category") or "general",
                 "duration_min": int(wk.get("duration_min") or 30),
@@ -165,7 +167,7 @@ async def _apply_to_diary_and_notify(
         ok = r.status_code in (200, 201)
         if not ok:
             logger.error("Failed to create workout: %s %s", r.status_code, r.text)
-        return ok, {"action": "create_workout", "title": wk.get("title"), "status": r.status_code}
+        return ok, {"action": "create_workout", "date": w_date, "title": wk.get("title"), "status": r.status_code}
 
     async def _do_update_meal(upd: dict):
         mid = upd.get("id")
@@ -417,6 +419,7 @@ async def _run_voice_job(
                 step_current=6,
                 step_total=6,
                 entry_date=result.get("entry_date"),
+                entry_dates=result.get("entry_dates") or ([result["entry_date"]] if result.get("entry_date") else []),
                 summary=result.get("summary") or "Дневник обновлён",
                 transcript=transcript,
                 result=result,

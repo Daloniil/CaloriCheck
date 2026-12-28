@@ -143,17 +143,31 @@ async def _search_usda(query: str) -> list[tuple[dict, dict]]:
         if r.status_code != 200:
             return results
         for f in r.json().get("foods", []):
-            nutrients = {
-                n.get("nutrientName", "").lower(): _safe_float(n.get("value"))
-                for n in f.get("foodNutrients", [])
-            }
-            kcal = nutrients.get("energy", 0.0)
-            if kcal <= 0:
-                for k, v in nutrients.items():
-                    if "energy" in k and v > 0:
-                        kcal = v
-                        break
-            if kcal <= 0:
+            kcal = 0.0
+            kj = 0.0
+            protein = 0.0
+            fat = 0.0
+            carbs = 0.0
+            for n in f.get("foodNutrients", []):
+                nname = (n.get("nutrientName") or "").lower()
+                unit = (n.get("unitName") or "").upper()
+                val = _safe_float(n.get("value"))
+                if "energy" in nname and val > 0:
+                    if unit == "KCAL" and kcal <= 0:
+                        kcal = val
+                    elif unit == "KJ" and kj <= 0:
+                        kj = val
+                    elif unit == "" and kcal <= 0 and val <= 900:
+                        kcal = val
+                elif nname == "protein":
+                    protein = val
+                elif nname == "total lipid (fat)":
+                    fat = val
+                elif nname == "carbohydrate, by difference":
+                    carbs = val
+            if kcal <= 0 and kj > 0:
+                kcal = round(kj / 4.184, 1)
+            if kcal <= 0 or kcal > 900:
                 continue
             item = {
                 "source": "usda",
@@ -161,9 +175,9 @@ async def _search_usda(query: str) -> list[tuple[dict, dict]]:
                 "name": (f.get("description") or "").strip(),
                 "brand": (f.get("brandOwner") or f.get("brandName") or "").strip(),
                 "kcal_per_100g": kcal,
-                "protein_100g": nutrients.get("protein", 0.0),
-                "fat_100g": nutrients.get("total lipid (fat)", 0.0),
-                "carbs_100g": nutrients.get("carbohydrate, by difference", 0.0),
+                "protein_100g": protein,
+                "fat_100g": fat,
+                "carbs_100g": carbs,
             }
             results.append((item, f))
     except Exception:

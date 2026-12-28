@@ -22,7 +22,7 @@ logger = logging.getLogger("caloricheck.agent")
 SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог CaloriCheck. В приложении НЕТ группировки в «завтрак/обед/ужин» — ведётся простой плоский список блюд/напитков и тренировок.
 
 ПРАВИЛА СКОРОСТИ:
-1. ДАТА: «сегодня/вчера/позавчера» уже даны в запросе. НЕ вызывай тул даты для них.
+1. ДАТА: «сегодня/вчера/позавчера» уже даны в запросе. НЕ вызывай тул даты для них. Если пользователь упоминает РАЗНЫЕ даты в одном сообщении (например «вчера... и сегодня...») — ОБЯЗАТЕЛЬНО укажи поле `"date": "YYYY-MM-DD"` у КАЖДОГО элемента в `add` и `workouts`!
 2. РЕДАКТИРОВАНИЕ/УДАЛЕНИЕ: вызови `get_diary_day(date=entry_date)` ровно 1 РАЗ, только если нужно изменить или удалить существующую запись.
 3. ПОИСК ПРОДУКТОВ: вызови `search_food_nutrition(query, english_query)` для ВСЕХ новых продуктов СРАЗУ ПАРАЛЛЕЛЬНО в одном шаге, МАКСИМУМ 1 РАЗ на продукт. Если не найдено — сразу используй стандартные КБЖУ (`source: "custom"`).
 4. ТРЕНИРОВКИ: вызови `estimate_workout_calories`.
@@ -30,20 +30,20 @@ SYSTEM_PROMPT = """Ты — быстрый ИИ-нутрициолог CaloriChe
    - Поле `grams` ВСЕГДА указывай в граммах/мл, НИКОГДА не ставь туда количество штук! Переводи штуки в реальный вес: 1 киви ≈ 75 г (2 шт = 150 г), 1 яйцо ≈ 55 г, 1 банан ≈ 120 г, 1 яблоко ≈ 150 г, 1 стакан ≈ 200-250 мл.
    - Для готовых блюд (паста, макароны, рис, гречка, каша) используй КБЖУ ГОТОВОГО (варёного) блюда (~110-180 ккал/100г), а НЕ сухих макарон/круп (~350-380 ккал/100г)!
    - Названия пиши на естественном русском языке (бренды на латинице внутри русского названия разрешены: «Сидр Somersby», «Энергетик Red Bull», «Кола Zero»).
-6. НЕ ДУБЛИРУЙ: если блюдо обновляется в `update` — НЕ добавляй его в `add`. Если запись в `delete` — НЕ добавляй её в `update`.
+6. НЕ ДУБЛИРУЙ: если блюдо обновляется в `update` — НЕ добавляй его в `add` на ту же дату. Если запись в `delete` — НЕ добавляй её в `update`. (Одинаковое блюдо в РАЗНЫЕ даты — это НЕ дубль, добавляй оба с разными `"date"`!)
 
 Верни ТОЛЬКО компактный валидный JSON:
 {
   "entry_date": "YYYY-MM-DD",
   "add": [
-    {"name": "Сидр Somersby", "grams": 500, "kcal_100g": 43, "p_100g": 0, "f_100g": 0, "c_100g": 4, "source": "custom"}
+    {"date": "YYYY-MM-DD", "name": "Сидр Somersby", "grams": 500, "kcal_100g": 43, "p_100g": 0, "f_100g": 0, "c_100g": 4, "source": "custom"}
   ],
   "update": [
     {"id": "UUID-записи", "grams": 400}
   ],
   "delete": ["UUID-записи"],
   "workouts": [
-    {"title": "Бег", "category": "cardio", "duration_min": 45, "burned_kcal": 450}
+    {"date": "YYYY-MM-DD", "title": "Бег", "category": "cardio", "duration_min": 45, "burned_kcal": 450}
   ],
   "workout_updates": [],
   "workout_deletes": []
@@ -118,8 +118,20 @@ def _to_item_dict(raw: dict) -> dict:
 
 
 def _expand_compact_diff(raw: dict, diary_foods_by_id: dict[str, dict], today_iso: str, text: str) -> dict:
-    """Convert compact flat diff (add/update/delete) into diary-service payload format."""
-    # Support both new flat keys (add/update/delete) and legacy keys (meals/meal_updates/meal_deletes)
+    """Convert compact flat diff (add/update/delete) into diary-service payload format, preserving per-item dates."""
+    root_date = str(raw.get("entry_date") or today_iso)
+    touched_dates: list[str] = []
+
+    def _pick_date(obj: dict) -> str:
+        d = str(obj.get("date") or obj.get("entry_date") or root_date).strip()
+        if len(d) >= 10:
+            d = d[:10]
+        else:
+            d = root_date
+        if d not in touched_dates:
+            touched_dates.append(d)
+        return d
+
     meals: list[dict] = []
     for entry in raw.get("add") or []:
         if not isinstance(entry, dict):
@@ -127,6 +139,7 @@ def _expand_compact_diff(raw: dict, diary_foods_by_id: dict[str, dict], today_is
         item = _to_item_dict(entry)
         meals.append(
             {
+                "entry_date": _pick_date(entry),
                 "meal_type": "meal",
                 "title": item["name"],
                 "items": [item],
@@ -136,17 +149,27 @@ def _expand_compact_diff(raw: dict, diary_foods_by_id: dict[str, dict], today_is
     for legacy_meal in raw.get("meals") or []:
         if not isinstance(legacy_meal, dict):
             continue
+        m_date = _pick_date(legacy_meal)
         for it in legacy_meal.get("items") or []:
             if not isinstance(it, dict):
                 continue
             item = _to_item_dict(it)
             meals.append(
                 {
+                    "entry_date": str(it.get("date") or m_date)[:10],
                     "meal_type": "meal",
                     "title": item["name"],
                     "items": [item],
                 }
             )
+
+    workouts: list[dict] = []
+    for wk in raw.get("workouts") or []:
+        if not isinstance(wk, dict):
+            continue
+        w_copy = dict(wk)
+        w_copy["entry_date"] = _pick_date(wk)
+        workouts.append(w_copy)
 
     meal_updates: list[dict] = []
     for upd in (raw.get("update") or []) + (raw.get("meal_updates") or []):
@@ -186,12 +209,14 @@ def _expand_compact_diff(raw: dict, diary_foods_by_id: dict[str, dict], today_is
             title = (d.get("title") if isinstance(d, dict) else None) or ex.get("name") or ex.get("title") or "запись"
             meal_deletes.append({"id": mid, "title": str(title)})
 
-    entry_date = str(raw.get("entry_date") or today_iso)
+    if not touched_dates:
+        touched_dates.append(root_date)
     return {
-        "entry_date": entry_date,
-        "date_label": entry_date,
+        "entry_date": root_date,
+        "entry_dates": touched_dates,
+        "date_label": root_date,
         "meals": meals,
-        "workouts": raw.get("workouts") or [],
+        "workouts": workouts,
         "meal_updates": meal_updates,
         "meal_deletes": meal_deletes,
         "workout_updates": raw.get("workout_updates") or [],

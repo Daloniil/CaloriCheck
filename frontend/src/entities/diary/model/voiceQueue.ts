@@ -47,6 +47,7 @@ interface JobPollResponse {
   step_current?: number;
   step_total?: number;
   entry_date?: string;
+  entry_dates?: string[];
   summary?: string;
   detail?: string;
   transcript?: string;
@@ -255,8 +256,11 @@ export const useVoiceQueueStore = create<VoiceQueueState>((set, get) => ({
           if (job.status === 'done') {
             const diary = useDiaryStore.getState();
             const targetDate = job.entry_date || diary.selectedDate;
+            const allDates = Array.from(
+              new Set([targetDate, ...(job.entry_dates ?? [])].filter(Boolean)),
+            );
             diary.setSelectedDate(targetDate);
-            await diary.fetchDay(targetDate);
+            await Promise.all(allDates.map((d) => diary.fetchDay(d)));
             pushNotice({
               kind: 'done',
               title: 'Добавлено',
