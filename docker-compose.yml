@@ -146,24 +146,6 @@ services:
     depends_on:
       - api-gateway
 
-  pg-backup:
-    image: postgres:16-alpine
-    container_name: caloricheck-postgres-backup
-    restart: unless-stopped
-    environment:
-      PGHOST: postgres
-      PGUSER: ${POSTGRES_USER:-caloricheck}
-      PGPASSWORD: ${POSTGRES_PASSWORD:-caloricheck_secret}
-      PGDATABASE: ${POSTGRES_DB:-caloricheck}
-      BACKUP_DIR: /backups
-    volumes:
-      - ./backups:/backups
-      - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
-    entrypoint: ["/bin/sh", "-c", "while true; do sh /usr/local/bin/backup_postgres.sh; sleep 86400; done"]
-    depends_on:
-      postgres:
-        condition: service_healthy
-
 volumes:
   pgdata:
   whisper-cache:
