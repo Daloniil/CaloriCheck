@@ -1,13 +1,13 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"log"
 	"math"
 	"net/http"
+	"net/mail"
 	"os"
 	"strconv"
 	"strings"
@@ -20,41 +20,6 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
-var authLogClient = &http.Client{
-	Timeout: 2 * time.Second,
-	Transport: &http.Transport{
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 8,
-		IdleConnTimeout:     90 * time.Second,
-	},
-}
-
-func emitAuthLog(level, message, method, path string, status int, userID string) {
-	diaryURL := os.Getenv("DIARY_SERVICE_URL")
-	if diaryURL == "" {
-		diaryURL = "http://diary-service:8082"
-	}
-	payload := map[string]any{
-		"service":     "auth-service",
-		"level":       level,
-		"message":     message,
-		"method":      method,
-		"path":        path,
-		"status_code": status,
-		"user_id":     userID,
-	}
-	go func() {
-		b, err := json.Marshal(payload)
-		if err != nil {
-			return
-		}
-		resp, err := authLogClient.Post(strings.TrimRight(diaryURL, "/")+"/internal/logs", "application/json", bytes.NewReader(b))
-		if err == nil {
-			resp.Body.Close()
-		}
-	}()
-}
-
 type Server struct {
 	db         *pgxpool.Pool
 	jwtSecret  []byte
@@ -65,11 +30,15 @@ type Server struct {
 type User struct {
 	ID       string `json:"id"`
 	Username string `json:"username"`
+	Email    string `json:"email,omitempty"`
+	Name     string `json:"name,omitempty"`
 }
 
 type UserProfile struct {
 	UserID          string  `json:"user_id"`
 	Username        string  `json:"username,omitempty"`
+	Email           string  `json:"email,omitempty"`
+	Name            string  `json:"name,omitempty"`
 	Age             int     `json:"age"`
 	HeightCm        float64 `json:"height_cm"`
 	WeightKg        float64 `json:"weight_kg"`
@@ -84,6 +53,8 @@ type UserProfile struct {
 
 type authRequest struct {
 	Username        string   `json:"username"`
+	Email           string   `json:"email"`
+	Name            string   `json:"name"`
 	Password        string   `json:"password"`
 	Age             *int     `json:"age,omitempty"`
 	HeightCm        *float64 `json:"height_cm,omitempty"`
@@ -101,6 +72,8 @@ type authResponse struct {
 }
 
 type updateProfileRequest struct {
+	Name            *string  `json:"name"`
+	Username        *string  `json:"username"`
 	Age             *int     `json:"age"`
 	HeightCm        *float64 `json:"height_cm"`
 	WeightKg        *float64 `json:"weight_kg"`
@@ -152,15 +125,41 @@ func (s *Server) signToken(u User) (string, error) {
 	return token.SignedString(s.jwtSecret)
 }
 
+func isValidEmail(raw string) bool {
+	addr, err := mail.ParseAddress(raw)
+	if err != nil || addr.Address != raw {
+		return false
+	}
+	parts := strings.Split(raw, "@")
+	if len(parts) != 2 || len(parts[0]) == 0 || !strings.Contains(parts[1], ".") {
+		return false
+	}
+	domainParts := strings.Split(parts[1], ".")
+	return len(domainParts[len(domainParts)-1]) >= 2
+}
+
+func (s *Server) ensureUsersSchema(ctx context.Context) error {
+	_, err := s.db.Exec(ctx, `
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
+		ALTER TABLE users ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT '';
+		CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+			ON users (LOWER(email))
+			WHERE email IS NOT NULL AND email <> '';
+	`)
+	return err
+}
+
 func (s *Server) fetchProfile(ctx context.Context, userID string) (UserProfile, error) {
 	var p UserProfile
 	err := s.db.QueryRow(ctx, `
-		SELECT p.user_id::text, u.username, p.age, p.height_cm, p.weight_kg, p.sex, p.activity_level, p.goal_deficit_kcal, p.timezone
+		SELECT p.user_id::text, u.username, COALESCE(u.email, ''), COALESCE(u.name, ''),
+		       p.age, p.height_cm, p.weight_kg, p.sex, p.activity_level, p.goal_deficit_kcal, p.timezone
 		FROM user_profiles p
 		JOIN users u ON u.id = p.user_id
 		WHERE p.user_id = $1::uuid
 	`, userID).Scan(
-		&p.UserID, &p.Username, &p.Age, &p.HeightCm, &p.WeightKg, &p.Sex, &p.ActivityLevel, &p.GoalDeficitKcal, &p.Timezone,
+		&p.UserID, &p.Username, &p.Email, &p.Name,
+		&p.Age, &p.HeightCm, &p.WeightKg, &p.Sex, &p.ActivityLevel, &p.GoalDeficitKcal, &p.Timezone,
 	)
 	if err != nil {
 		return p, err
@@ -175,9 +174,27 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
-	if len(req.Username) < 3 || len(req.Password) < 4 {
-		writeError(w, http.StatusBadRequest, "username must be >= 3 chars and password >= 4 chars")
+	email := strings.TrimSpace(strings.ToLower(req.Email))
+	name := strings.TrimSpace(req.Name)
+	username := strings.TrimSpace(strings.ToLower(req.Username))
+
+	// Primary registration flow: email + name + password
+	if email != "" {
+		if !isValidEmail(email) {
+			writeError(w, http.StatusBadRequest, "Укажите корректный адрес электронной почты")
+			return
+		}
+		if name == "" || len([]rune(name)) > 80 {
+			writeError(w, http.StatusBadRequest, "Укажите ваше имя (от 1 до 80 символов)")
+			return
+		}
+		username = email
+	} else if len(username) < 3 {
+		writeError(w, http.StatusBadRequest, "Укажите почту и имя")
+		return
+	}
+	if len(req.Password) < 4 {
+		writeError(w, http.StatusBadRequest, "Пароль должен содержать минимум 4 символа")
 		return
 	}
 
@@ -196,15 +213,19 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback(ctx)
 
 	var u User
+	var emailArg any
+	if email != "" {
+		emailArg = email
+	}
 	err = tx.QueryRow(ctx, `
-		INSERT INTO users (username, password_hash)
-		VALUES ($1, $2)
-		RETURNING id::text, username
-	`, req.Username, string(hash)).Scan(&u.ID, &u.Username)
+		INSERT INTO users (username, email, name, password_hash)
+		VALUES ($1, $2, $3, $4)
+		RETURNING id::text, username, COALESCE(email, ''), COALESCE(name, '')
+	`, username, emailArg, name, string(hash)).Scan(&u.ID, &u.Username, &u.Email, &u.Name)
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			writeError(w, http.StatusConflict, "username already exists")
+			writeError(w, http.StatusConflict, "Пользователь с такой почтой уже зарегистрирован")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "failed to create user")
@@ -267,7 +288,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	emitAuthLog("info", "user registered: "+u.Username, "POST", "/api/auth/register", http.StatusCreated, u.ID)
 	writeJSON(w, http.StatusCreated, authResponse{
 		AccessToken:  token,
 		RefreshToken: refreshToken,
@@ -282,16 +302,26 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
-	req.Username = strings.TrimSpace(strings.ToLower(req.Username))
+	identifier := strings.TrimSpace(strings.ToLower(req.Email))
+	if identifier == "" {
+		identifier = strings.TrimSpace(strings.ToLower(req.Username))
+	}
+	if identifier == "" {
+		writeError(w, http.StatusBadRequest, "Укажите почту или логин")
+		return
+	}
 
 	var u User
 	var passwordHash string
 	err := s.db.QueryRow(r.Context(), `
-		SELECT id::text, username, password_hash FROM users WHERE username = $1
-	`, req.Username).Scan(&u.ID, &u.Username, &passwordHash)
+		SELECT id::text, username, COALESCE(email, ''), COALESCE(name, ''), password_hash
+		FROM users
+		WHERE LOWER(email) = $1 OR username = $1
+		LIMIT 1
+	`, identifier).Scan(&u.ID, &u.Username, &u.Email, &u.Name, &passwordHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			writeError(w, http.StatusUnauthorized, "invalid username or password")
+			writeError(w, http.StatusUnauthorized, "Неверная почта/логин или пароль")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "database error")
@@ -299,8 +329,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(passwordHash), []byte(req.Password)); err != nil {
-		emitAuthLog("warn", "failed login attempt for "+req.Username, "POST", "/api/auth/login", http.StatusUnauthorized, u.ID)
-		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		writeError(w, http.StatusUnauthorized, "Неверная почта/логин или пароль")
 		return
 	}
 
@@ -321,7 +350,6 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	emitAuthLog("info", "user logged in: "+u.Username, "POST", "/api/auth/login", http.StatusOK, u.ID)
 	writeJSON(w, http.StatusOK, authResponse{
 		AccessToken:  token,
 		RefreshToken: refreshToken,
@@ -361,6 +389,57 @@ func (s *Server) handleUpdateProfile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusNotFound, "profile not found")
 		return
+	}
+
+	// Update account identity fields (name & username/nickname) if provided
+	userChanged := false
+	newName := current.Name
+	newUsername := current.Username
+
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if len([]rune(trimmed)) > 80 {
+			writeError(w, http.StatusBadRequest, "Имя не должно превышать 80 символов")
+			return
+		}
+		if trimmed != current.Name {
+			newName = trimmed
+			userChanged = true
+		}
+	}
+	if req.Username != nil {
+		trimmed := strings.TrimSpace(strings.ToLower(*req.Username))
+		if len([]rune(trimmed)) < 3 || len([]rune(trimmed)) > 50 {
+			writeError(w, http.StatusBadRequest, "Никнейм должен содержать от 3 до 50 символов")
+			return
+		}
+		if strings.ContainsAny(trimmed, " \t\n\r") {
+			writeError(w, http.StatusBadRequest, "Никнейм не должен содержать пробелы")
+			return
+		}
+		if trimmed != current.Username {
+			newUsername = trimmed
+			userChanged = true
+		}
+	}
+
+	if userChanged {
+		_, err = s.db.Exec(r.Context(), `
+			UPDATE users
+			SET name = $2, username = $3
+			WHERE id = $1::uuid
+		`, userID, newName, newUsername)
+		if err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				writeError(w, http.StatusConflict, "Этот никнейм уже занят")
+				return
+			}
+			writeError(w, http.StatusBadRequest, "Не удалось обновить данные аккаунта")
+			return
+		}
+		current.Name = newName
+		current.Username = newUsername
 	}
 
 	if req.Age != nil {
@@ -458,6 +537,9 @@ func main() {
 		jwtSecret:  []byte(jwtSecret),
 		accessTTL:  time.Duration(accessMin) * time.Minute,
 		refreshTTL: time.Duration(refreshHours) * time.Hour,
+	}
+	if err := srv.ensureUsersSchema(ctx); err != nil {
+		log.Printf("warning: failed to initialize users email/name schema: %v", err)
 	}
 	if err := srv.ensureSessionsSchema(ctx); err != nil {
 		log.Printf("warning: failed to initialize user_sessions schema: %v", err)

@@ -7,27 +7,11 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
 )
-
-type ServiceLogEntry struct {
-	ID         int64           `json:"id"`
-	CreatedAt  time.Time       `json:"created_at"`
-	Service    string          `json:"service"`
-	Level      string          `json:"level"`
-	Message    string          `json:"message"`
-	Method     string          `json:"method,omitempty"`
-	Path       string          `json:"path,omitempty"`
-	StatusCode int             `json:"status_code,omitempty"`
-	DurationMs int             `json:"duration_ms,omitempty"`
-	UserID     string          `json:"user_id,omitempty"`
-	TraceID    string          `json:"trace_id,omitempty"`
-	Metadata   json.RawMessage `json:"metadata,omitempty"`
-}
 
 type LLMTrace struct {
 	ID              string          `json:"id"`
@@ -62,23 +46,6 @@ type LLMTraceStep struct {
 
 func (s *Server) ensureObservabilitySchema(ctx context.Context) error {
 	_, err := s.db.Exec(ctx, `
-		CREATE TABLE IF NOT EXISTS service_logs (
-			id BIGSERIAL PRIMARY KEY,
-			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-			service TEXT NOT NULL,
-			level TEXT NOT NULL DEFAULT 'info',
-			message TEXT NOT NULL,
-			method TEXT NOT NULL DEFAULT '',
-			path TEXT NOT NULL DEFAULT '',
-			status_code INT NOT NULL DEFAULT 0,
-			duration_ms INT NOT NULL DEFAULT 0,
-			user_id TEXT NOT NULL DEFAULT '',
-			trace_id TEXT NOT NULL DEFAULT '',
-			metadata JSONB NOT NULL DEFAULT '{}'::jsonb
-		);
-		CREATE INDEX IF NOT EXISTS idx_service_logs_created_at ON service_logs (created_at DESC);
-		CREATE INDEX IF NOT EXISTS idx_service_logs_service_level ON service_logs (service, level, created_at DESC);
-
 		CREATE TABLE IF NOT EXISTS llm_traces (
 			id UUID PRIMARY KEY,
 			job_id TEXT UNIQUE NOT NULL,
@@ -115,45 +82,7 @@ func (s *Server) ensureObservabilitySchema(ctx context.Context) error {
 	return err
 }
 
-// recordInternalLog persists a diary-service log asynchronously without blocking handlers.
-func (s *Server) recordInternalLog(level, message, method, path string, statusCode, durationMs int, userID string, meta map[string]any) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		metaBytes := []byte(`{}`)
-		if len(meta) > 0 {
-			if b, err := json.Marshal(meta); err == nil {
-				metaBytes = b
-			}
-		}
-		_, _ = s.db.Exec(ctx, `
-			INSERT INTO service_logs (service, level, message, method, path, status_code, duration_ms, user_id, metadata)
-			VALUES ('diary-service', $1, $2, $3, $4, $5, $6, $7, $8::jsonb)
-		`, level, message, method, path, statusCode, durationMs, userID, metaBytes)
-	}()
-}
-
-// ---- Internal Ingest Endpoints (called by api-gateway, auth-service, ai-orchestrator) ----
-
-func (s *Server) handleInternalIngestLog(w http.ResponseWriter, r *http.Request) {
-	var req ServiceLogEntry
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
-		return
-	}
-	if req.Service == "" {
-		req.Service = "unknown"
-	}
-	if req.Level == "" {
-		req.Level = "info"
-	}
-	if len(req.Metadata) == 0 {
-		req.Metadata = json.RawMessage(`{}`)
-	}
-	req.Level = strings.ToLower(req.Level)
-	enqueueServiceLog(req)
-	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
-}
+// ---- Internal Trace Ingest Endpoints (called by ai-orchestrator) ----
 
 func (s *Server) handleInternalCreateTrace(w http.ResponseWriter, r *http.Request) {
 	var req LLMTrace
@@ -261,7 +190,7 @@ func (s *Server) handleInternalFinishTrace(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// ---- Admin Auth & Read Endpoints (ONLY accessible via local-only admin-frontend on 127.0.0.1:8089) ----
+// ---- Admin Auth & Trace Read Endpoints (ONLY accessible via local-only admin-frontend on 127.0.0.1:8089) ----
 
 func (s *Server) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	adminUser := os.Getenv("ADMIN_USERNAME")
@@ -336,116 +265,23 @@ func (s *Server) requireAdminAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-type ServiceHealthItem struct {
-	Name      string `json:"name"`
-	Status    string `json:"status"`
-	LatencyMs int64  `json:"latency_ms"`
-	Detail    string `json:"detail,omitempty"`
-}
-
-func probeHTTPService(name, url string) ServiceHealthItem {
-	start := time.Now()
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(url)
-	lat := time.Since(start).Milliseconds()
-	if err != nil {
-		return ServiceHealthItem{Name: name, Status: "down", LatencyMs: lat, Detail: err.Error()}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return ServiceHealthItem{Name: name, Status: "up", LatencyMs: lat}
-	}
-	return ServiceHealthItem{Name: name, Status: "degraded", LatencyMs: lat, Detail: resp.Status}
-}
-
-func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-
-	// Live health checks
-	authURL := os.Getenv("AUTH_SERVICE_URL")
-	if authURL == "" {
-		authURL = "http://auth-service:8081"
-	}
-	aiURL := os.Getenv("AI_SERVICE_URL")
-	if aiURL == "" {
-		aiURL = "http://ai-orchestrator:8083"
-	}
-	mcpURL := os.Getenv("MCP_SERVICE_URL")
-	if mcpURL == "" {
-		mcpURL = "http://mcp-service:8084"
-	}
-
-	pgStart := time.Now()
-	pgStatus := "up"
-	pgDetail := ""
-	if err := s.db.Ping(ctx); err != nil {
-		pgStatus = "down"
-		pgDetail = err.Error()
-	}
-	pgLat := time.Since(pgStart).Milliseconds()
-
-	services := []ServiceHealthItem{
-		{Name: "postgres", Status: pgStatus, LatencyMs: pgLat, Detail: pgDetail},
-		{Name: "diary-service", Status: "up", LatencyMs: 1},
-		probeHTTPService("auth-service", authURL+"/health"),
-		probeHTTPService("mcp-service", mcpURL+"/health"),
-		probeHTTPService("ai-orchestrator", aiURL+"/health"),
-	}
-
-	var totalTraces24h, doneTraces24h, errorTraces24h, processingTraces int
-	var avgDurationMs float64
-	_ = s.db.QueryRow(ctx, `
-		SELECT
-			COUNT(*) FILTER (WHERE started_at >= NOW() - INTERVAL '24 hours'),
-			COUNT(*) FILTER (WHERE started_at >= NOW() - INTERVAL '24 hours' AND status = 'done'),
-			COUNT(*) FILTER (WHERE started_at >= NOW() - INTERVAL '24 hours' AND status = 'error'),
-			COUNT(*) FILTER (WHERE status = 'processing' AND started_at >= NOW() - INTERVAL '15 minutes'),
-			COALESCE(AVG(total_duration_ms) FILTER (WHERE started_at >= NOW() - INTERVAL '24 hours' AND total_duration_ms > 0), 0)
-		FROM llm_traces
-	`).Scan(&totalTraces24h, &doneTraces24h, &errorTraces24h, &processingTraces, &avgDurationMs)
-
-	var totalLogs24h, errorLogs24h int
-	_ = s.db.QueryRow(ctx, `
-		SELECT
-			COUNT(*),
-			COUNT(*) FILTER (WHERE level = 'error')
-		FROM service_logs
-		WHERE created_at >= NOW() - INTERVAL '24 hours'
-	`).Scan(&totalLogs24h, &errorLogs24h)
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"services": services,
-		"stats_24h": map[string]any{
-			"total_traces":      totalTraces24h,
-			"done_traces":       doneTraces24h,
-			"error_traces":      errorTraces24h,
-			"processing_traces": processingTraces,
-			"avg_duration_ms":   int(avgDurationMs),
-			"total_logs":        totalLogs24h,
-			"error_logs":        errorLogs24h,
-		},
-	})
-}
-
 func (s *Server) handleAdminListTraces(w http.ResponseWriter, r *http.Request) {
-	limit := 50
-	if lq := r.URL.Query().Get("limit"); lq != "" {
-		if n, err := strconv.Atoi(lq); err == nil && n > 0 && n <= 200 {
-			limit = n
-		}
-	}
+	limit, offset := parseLimitOffset(r, 25, 100)
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
 	searchQ := strings.TrimSpace(r.URL.Query().Get("q"))
+	userIDFilter := strings.TrimSpace(r.URL.Query().Get("user_id"))
 
 	rows, err := s.db.Query(r.Context(), `
 		SELECT id::text, job_id, user_id, username, status, transcript, model,
-		       started_at, finished_at, total_duration_ms, step_count, error_text, result_summary
+		       started_at, finished_at, total_duration_ms, step_count, error_text, result_summary,
+		       COUNT(*) OVER()::int AS total_count
 		FROM llm_traces
 		WHERE ($1 = '' OR status = $1)
 		  AND ($2 = '' OR transcript ILIKE '%' || $2 || '%' OR username ILIKE '%' || $2 || '%' OR job_id ILIKE '%' || $2 || '%')
+		  AND ($3 = '' OR user_id = $3)
 		ORDER BY started_at DESC
-		LIMIT $3
-	`, statusFilter, searchQ, limit)
+		LIMIT $4 OFFSET $5
+	`, statusFilter, searchQ, userIDFilter, limit, offset)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load traces")
 		return
@@ -453,12 +289,14 @@ func (s *Server) handleAdminListTraces(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	traces := make([]LLMTrace, 0)
+	total := 0
 	for rows.Next() {
 		var t LLMTrace
 		var summaryBytes []byte
 		if err := rows.Scan(
 			&t.ID, &t.JobID, &t.UserID, &t.Username, &t.Status, &t.Transcript, &t.Model,
 			&t.StartedAt, &t.FinishedAt, &t.TotalDurationMs, &t.StepCount, &t.ErrorText, &summaryBytes,
+			&total,
 		); err != nil {
 			log.Printf("scan trace error: %v", err)
 			continue
@@ -466,7 +304,13 @@ func (s *Server) handleAdminListTraces(w http.ResponseWriter, r *http.Request) {
 		t.ResultSummary = json.RawMessage(summaryBytes)
 		traces = append(traces, t)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"traces": traces})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"traces":   traces,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+		"has_more": offset+len(traces) < total,
+	})
 }
 
 func (s *Server) handleAdminGetTrace(w http.ResponseWriter, r *http.Request) {
@@ -524,56 +368,12 @@ func (s *Server) handleAdminGetTrace(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, t)
 }
 
-func (s *Server) handleAdminListLogs(w http.ResponseWriter, r *http.Request) {
-	limit := 100
-	if lq := r.URL.Query().Get("limit"); lq != "" {
-		if n, err := strconv.Atoi(lq); err == nil && n > 0 && n <= 500 {
-			limit = n
-		}
-	}
-	serviceFilter := strings.TrimSpace(r.URL.Query().Get("service"))
-	levelFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level")))
-	searchQ := strings.TrimSpace(r.URL.Query().Get("q"))
-
-	rows, err := s.db.Query(r.Context(), `
-		SELECT id, created_at, service, level, message, method, path, status_code, duration_ms, user_id, trace_id, metadata
-		FROM service_logs
-		WHERE ($1 = '' OR service = $1)
-		  AND ($2 = '' OR level = $2)
-		  AND ($3 = '' OR message ILIKE '%' || $3 || '%' OR path ILIKE '%' || $3 || '%' OR trace_id ILIKE '%' || $3 || '%')
-		ORDER BY id DESC
-		LIMIT $4
-	`, serviceFilter, levelFilter, searchQ, limit)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to load logs")
-		return
-	}
-	defer rows.Close()
-
-	logs := make([]ServiceLogEntry, 0)
-	for rows.Next() {
-		var entry ServiceLogEntry
-		var metaB []byte
-		if err := rows.Scan(
-			&entry.ID, &entry.CreatedAt, &entry.Service, &entry.Level, &entry.Message,
-			&entry.Method, &entry.Path, &entry.StatusCode, &entry.DurationMs,
-			&entry.UserID, &entry.TraceID, &metaB,
-		); err != nil {
-			continue
-		}
-		entry.Metadata = json.RawMessage(metaB)
-		logs = append(logs, entry)
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
-}
-
 func (s *Server) startObservabilityRetentionLoop() {
 	go func() {
 		ticker := time.NewTicker(6 * time.Hour)
 		defer ticker.Stop()
 		for range ticker.C {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			_, _ = s.db.Exec(ctx, `DELETE FROM service_logs WHERE created_at < NOW() - INTERVAL '14 days'`)
 			_, _ = s.db.Exec(ctx, `DELETE FROM llm_traces WHERE started_at < NOW() - INTERVAL '30 days'`)
 			cancel()
 		}

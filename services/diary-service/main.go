@@ -18,6 +18,8 @@ type Server struct {
 	db           *pgxpool.Pool
 	vapidPublic  string
 	vapidPrivate string
+	billing      BillingProvider
+	giftLimiter  *giftRateLimiter
 }
 
 type MealItem struct {
@@ -376,6 +378,7 @@ func (s *Server) handleCreateMeal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.UserID = userID
+	s.scheduleFreeUpsellPush(userID)
 	writeJSON(w, http.StatusCreated, req)
 }
 
@@ -479,6 +482,7 @@ func (s *Server) handleCreateWorkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.UserID = userID
+	s.scheduleFreeUpsellPush(userID)
 	writeJSON(w, http.StatusCreated, req)
 }
 
@@ -647,7 +651,11 @@ func main() {
 	}
 	defer pool.Close()
 
-	srv := &Server{db: pool}
+	srv := &Server{
+		db:          pool,
+		billing:     NewMockBillingProvider(pool),
+		giftLimiter: newGiftRateLimiter(),
+	}
 	if err := srv.ensureHealthSchema(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize health schema: %v", err)
 	}
@@ -657,6 +665,18 @@ func main() {
 	if err := srv.ensureArchitectureSchema(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize architecture schema: %v", err)
 	}
+	if err := srv.ensureUserAdminSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize user admin schema: %v", err)
+	}
+	if err := srv.ensureBillingSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize billing schema: %v", err)
+	}
+	if err := srv.ensureCoachChatSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize coach chat schema: %v", err)
+	}
+	if err := srv.ensureDailyReportSchema(context.Background()); err != nil {
+		log.Printf("warning: failed to initialize daily report schema: %v", err)
+	}
 	if err := srv.ensureVAPIDKeys(context.Background()); err != nil {
 		log.Printf("warning: failed to initialize VAPID keys: %v", err)
 	}
@@ -665,7 +685,7 @@ func main() {
 	}
 	srv.startEveningReminderLoop()
 	srv.startObservabilityRetentionLoop()
-	srv.startBatchLogWriter()
+	srv.startBillingSyncLoop()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
@@ -688,20 +708,55 @@ func main() {
 	mux.HandleFunc("GET /api/foods/search", srv.handleFoodSearch)
 	mux.HandleFunc("POST /api/foods/cache", srv.handleFoodCacheUpsert)
 
-	// Local-only Admin Observability API (not exposed by api-gateway; proxied only by local admin-frontend)
+	// Subscriptions, Mock Billing & Gift Codes (authenticated via api-gateway JWT)
+	mux.HandleFunc("GET /api/me/subscription", srv.handleGetMySubscription)
+	mux.HandleFunc("POST /api/billing/subscribe", srv.handleBillingSubscribe)
+	mux.HandleFunc("POST /api/billing/cancel", srv.handleBillingCancel)
+	mux.HandleFunc("POST /api/billing/resume", srv.handleBillingResume)
+	mux.HandleFunc("POST /api/gift-codes/redeem", srv.handleRedeemGiftCode)
+
+	// AI Coach Chat History & Voice Note Audio (read endpoints also work in Free read-only mode)
+	mux.HandleFunc("GET /api/coach/conversations", srv.handleListCoachConversations)
+	mux.HandleFunc("POST /api/coach/conversations", srv.handleCreateCoachConversation)
+	mux.HandleFunc("GET /api/coach/conversations/{id}", srv.handleGetCoachConversation)
+	mux.HandleFunc("PATCH /api/coach/conversations/{id}", srv.handleUpdateCoachConversation)
+	mux.HandleFunc("DELETE /api/coach/conversations/{id}", srv.handleDeleteCoachConversation)
+	mux.HandleFunc("GET /api/coach/audio/{id}", srv.handleGetCoachAudio)
+	mux.HandleFunc("GET /api/coach/daily-report", srv.handleGetDailyProReport)
+	mux.HandleFunc("GET /api/coach/daily-reports", srv.handleListDailyProReports)
+
+	// Local-only Admin API (not exposed by api-gateway; proxied only by local admin-frontend)
 	mux.HandleFunc("POST /api/admin/login", srv.handleAdminLogin)
-	mux.HandleFunc("GET /api/admin/overview", srv.requireAdminAuth(srv.handleAdminOverview))
+	mux.HandleFunc("GET /api/admin/summary", srv.requireAdminAuth(srv.handleAdminSummary))
+	mux.HandleFunc("GET /api/admin/users/stats", srv.requireAdminAuth(srv.handleAdminUserStats))
+	mux.HandleFunc("GET /api/admin/users", srv.requireAdminAuth(srv.handleAdminListUsers))
+	mux.HandleFunc("PATCH /api/admin/users/{id}/llm-access", srv.requireAdminAuth(srv.handleAdminUpdateUserLLMAccess))
+	mux.HandleFunc("GET /api/admin/users/{id}/entitlements", srv.requireAdminAuth(srv.handleAdminGetUserEntitlements))
+	mux.HandleFunc("POST /api/admin/users/{id}/premium", srv.requireAdminAuth(srv.handleAdminGrantPremium))
+	mux.HandleFunc("DELETE /api/admin/users/{id}/premium", srv.requireAdminAuth(srv.handleAdminRevokePremium))
+	mux.HandleFunc("GET /api/admin/gift-codes", srv.requireAdminAuth(srv.handleAdminListGiftCodes))
+	mux.HandleFunc("POST /api/admin/gift-codes", srv.requireAdminAuth(srv.handleAdminGenerateGiftCodes))
+	mux.HandleFunc("POST /api/admin/gift-codes/{id}/revoke", srv.requireAdminAuth(srv.handleAdminRevokeGiftCode))
+	mux.HandleFunc("GET /api/admin/audit-logs", srv.requireAdminAuth(srv.handleAdminListAuditLogs))
+	mux.HandleFunc("GET /api/admin/traces/stats", srv.requireAdminAuth(srv.handleAdminTraceStats))
 	mux.HandleFunc("GET /api/admin/traces", srv.requireAdminAuth(srv.handleAdminListTraces))
 	mux.HandleFunc("GET /api/admin/traces/{id}", srv.requireAdminAuth(srv.handleAdminGetTrace))
-	mux.HandleFunc("GET /api/admin/logs", srv.requireAdminAuth(srv.handleAdminListLogs))
 
-	// Internal Observability & Job Persistence (Docker network only, not exposed via api-gateway)
-	mux.HandleFunc("POST /internal/logs", srv.handleInternalIngestLog)
+	// Internal Trace & Job Persistence (Docker network only, not exposed via api-gateway)
 	mux.HandleFunc("POST /internal/traces", srv.handleInternalCreateTrace)
 	mux.HandleFunc("POST /internal/traces/{id}/steps", srv.handleInternalAddTraceStep)
 	mux.HandleFunc("PATCH /internal/traces/{id}", srv.handleInternalFinishTrace)
 	mux.HandleFunc("PUT /internal/jobs", srv.handleInternalUpsertJob)
+	mux.HandleFunc("GET /internal/jobs/active", srv.handleInternalListActiveJobs)
 	mux.HandleFunc("GET /internal/jobs/{id}", srv.handleInternalGetJob)
+	mux.HandleFunc("GET /internal/users/{id}/llm-access", srv.handleInternalUserLLMAccess)
+	mux.HandleFunc("POST /internal/users/{id}/security-strike", srv.handleInternalRecordSecurityStrike)
+	mux.HandleFunc("GET /internal/coach/conversations/{id}/context", srv.handleInternalCoachContext)
+	mux.HandleFunc("POST /internal/coach/conversations/{id}/messages", srv.handleInternalCoachAppendMessage)
+	mux.HandleFunc("PATCH /internal/coach/conversations/{id}/meta", srv.handleInternalCoachUpdateMeta)
+	mux.HandleFunc("GET /internal/coach/daily-report", srv.handleInternalGetDailyProReport)
+	mux.HandleFunc("GET /internal/coach/daily-reports", srv.handleInternalListDailyProReports)
+	mux.HandleFunc("POST /internal/coach/daily-report", srv.handleInternalSaveDailyProReport)
 
 	httpSrv := &http.Server{
 		Addr:              ":" + port,

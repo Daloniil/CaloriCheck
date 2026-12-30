@@ -76,13 +76,14 @@ export function DashboardPage() {
   }, [today, selectedDate]);
 
   useEffect(() => {
-    if (!dayCache[selectedDate]) {
-      void fetchDay(selectedDate);
-    }
-    void prefetchDay(prevDate);
-    if (canGoNext) {
-      void prefetchDay(nextDate);
-    }
+    void fetchDay(selectedDate);
+    const timer = window.setTimeout(() => {
+      void prefetchDay(prevDate);
+      if (canGoNext) {
+        void prefetchDay(nextDate);
+      }
+    }, 250);
+    return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDate]);
 
@@ -288,7 +289,7 @@ export function DashboardPage() {
                   variant="ghost"
                   size="sm"
                   className="h-7 px-2 text-destructive hover:text-destructive"
-                  onClick={() => void fetchDay(selectedDate)}
+                  onClick={() => void fetchDay(selectedDate, { force: true })}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   Повторить

@@ -2,7 +2,8 @@ import asyncio
 import json
 from typing import Any
 
-from app.client import DIARY_SERVICE_URL, OFF_USER_AGENT, USDA_API_KEY, http_client
+from app.clients.http import http_client
+from app.config import DIARY_SERVICE_URL, OFF_USER_AGENT, USDA_API_KEY
 
 
 def _safe_float(val: Any) -> float:

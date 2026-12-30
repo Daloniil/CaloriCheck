@@ -1,18 +1,18 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
-  CalendarRange,
   Flame,
   RefreshCw,
-  RotateCcw,
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import { useDiaryStore, type HistoryDay } from '@/entities/diary/model/store';
+import { enumerateMonths, useDiaryStore, type HistoryDay } from '@/entities/diary/model/store';
 import { useSessionStore } from '@/entities/session/model/store';
 import { formatHumanDate, shiftISO, todayISO } from '@/shared/lib/dates';
 import { Button } from '@/shared/ui/button';
 import { Card } from '@/shared/ui/card';
+import { Pagination } from '@/shared/ui/pagination';
+import { DailyProgressReportCard } from '@/widgets/DailyProgressReport/DailyProgressReportCard';
 
 interface HistoryPageProps {
   onSelectDay: (date: string) => void;
@@ -58,14 +58,21 @@ function buildMonthGrid(year: number, month: number) {
 }
 
 export function HistoryPage({ onSelectDay }: HistoryPageProps) {
-  const { history, rangeHistory, isRangeLoading, rangeError, fetchHistory, fetchRangeHistory } = useDiaryStore();
+  const historyByDate = useDiaryStore((s) => s.historyByDate);
+  const loadingMonths = useDiaryStore((s) => s.loadingMonths);
+  const rangeError = useDiaryStore((s) => s.rangeError);
+  const ensureMonthLoaded = useDiaryStore((s) => s.ensureMonthLoaded);
+  const ensureRangeLoaded = useDiaryStore((s) => s.ensureRangeLoaded);
   const profile = useSessionStore((s) => s.profile);
   const tdee = profile?.tdee ?? 2400;
   const today = todayISO();
 
   const [startDate, setStartDate] = useState<string>(() => shiftISO(today, -6));
   const [endDate, setEndDate] = useState<string | null>(today);
+  const [daysPage, setDaysPage] = useState(1);
   const monthsScrollerRef = useRef<HTMLDivElement | null>(null);
+  const scrollInitDoneRef = useRef(false);
+  const scrollDebounceRef = useRef<number | null>(null);
 
   const rangeFrom = endDate ? (startDate <= endDate ? startDate : endDate) : startDate;
   const rangeTo = endDate ? (startDate <= endDate ? endDate : startDate) : startDate;
@@ -84,30 +91,66 @@ export function HistoryPage({ onSelectDay }: HistoryPageProps) {
     return list;
   }, []);
 
-  // Load markers for all 12 months once so horizontal swiping is instant
-  useEffect(() => {
-    const firstMonth = months[0];
-    const fromIso = `${firstMonth.key}-01`;
-    void fetchHistory(fromIso, today);
-  }, [fetchHistory, months, today]);
+  const [visibleMonthKey, setVisibleMonthKey] = useState<string>(
+    () => months[months.length - 1].key,
+  );
 
-  // Start scrolled to the latest (current) month on mount
-  useEffect(() => {
+  // Start scrolled to the latest (current) month on mount without firing intermediate scroll loads
+  useLayoutEffect(() => {
     const scroller = monthsScrollerRef.current;
     if (scroller) {
-      scroller.scrollLeft = scroller.scrollWidth;
+      scroller.scrollTo({ left: scroller.scrollWidth, behavior: 'instant' });
     }
+    const raf = requestAnimationFrame(() => {
+      scrollInitDoneRef.current = true;
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      if (scrollDebounceRef.current !== null) {
+        window.clearTimeout(scrollDebounceRef.current);
+      }
+    };
   }, []);
 
+  // Lazy-load ONLY missing months for the selected range first (coalesces adjacent months)
   useEffect(() => {
-    void fetchRangeHistory(rangeFrom, rangeTo);
-  }, [fetchRangeHistory, rangeFrom, rangeTo]);
+    void ensureRangeLoaded(rangeFrom, rangeTo);
+  }, [ensureRangeLoaded, rangeFrom, rangeTo]);
 
-  const monthByDate = useMemo(() => {
-    const map = new Map<string, HistoryDay>();
-    for (const d of history) map.set(d.date, d);
-    return map;
-  }, [history]);
+  // Lazy-load ONLY the currently visible month (deduplicated with range load above)
+  useEffect(() => {
+    void ensureMonthLoaded(visibleMonthKey);
+  }, [ensureMonthLoaded, visibleMonthKey]);
+
+  const handleMonthsScroll = useCallback(() => {
+    if (!scrollInitDoneRef.current) return;
+    if (scrollDebounceRef.current !== null) {
+      window.clearTimeout(scrollDebounceRef.current);
+    }
+    scrollDebounceRef.current = window.setTimeout(() => {
+      const scroller = monthsScrollerRef.current;
+      if (!scroller || scroller.clientWidth <= 0) return;
+      const rawIdx = Math.round(scroller.scrollLeft / scroller.clientWidth);
+      const clampedIdx = Math.max(0, Math.min(months.length - 1, rawIdx));
+      const key = months[clampedIdx]?.key;
+      if (key) {
+        setVisibleMonthKey((prev) => (prev === key ? prev : key));
+      }
+    }, 160);
+  }, [months]);
+
+  const rangeMonths = useMemo(() => enumerateMonths(rangeFrom, rangeTo), [rangeFrom, rangeTo]);
+  const isRangeLoading = rangeMonths.some((m) => Boolean(loadingMonths[m]));
+
+  const rangeHistory = useMemo<HistoryDay[]>(() => {
+    const list: HistoryDay[] = [];
+    for (const item of Object.values(historyByDate)) {
+      if (item.date >= rangeFrom && item.date <= rangeTo) {
+        list.push(item);
+      }
+    }
+    return list;
+  }, [historyByDate, rangeFrom, rangeTo]);
 
   const handleDayClick = (iso: string) => {
     if (endDate !== null) {
@@ -166,80 +209,40 @@ export function HistoryPage({ onSelectDay }: HistoryPageProps) {
   }, [rangeHistory, tdee]);
 
   const tdeeLinePct = Math.min(95, Math.round((tdee / stats.maxChartKcal) * 100));
+  const DAYS_PAGE_SIZE = 7;
+  const daysDesc = useMemo(() => [...stats.sortedAsc].reverse(), [stats.sortedAsc]);
+  const pagedDays = useMemo(() => {
+    const safeP = Math.min(daysPage, Math.max(1, Math.ceil(daysDesc.length / DAYS_PAGE_SIZE)));
+    return daysDesc.slice((safeP - 1) * DAYS_PAGE_SIZE, safeP * DAYS_PAGE_SIZE);
+  }, [daysDesc, daysPage]);
+
+  useEffect(() => {
+    setDaysPage(1);
+  }, [rangeFrom, rangeTo]);
 
   return (
     <div className="space-y-4 pb-[calc(7.5rem+env(safe-area-inset-bottom))]">
-      {/* Range Banner */}
-      <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-3.5 py-2.5">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary border border-primary/25">
-            <CalendarRange className="h-4 w-4" />
-          </span>
-          <div className="min-w-0">
-            <h1 className="text-sm font-semibold text-foreground truncate">
-              {isSingleDay
-                ? formatHumanDate(rangeFrom)
-                : `${formatShortISO(rangeFrom)} — ${formatShortISO(rangeTo)}`}
-            </h1>
-            <p className="text-xs text-muted-foreground">
-              {isSelectingSecond
-                ? 'Выбери вторую дату (можно в другом месяце)'
-                : isSingleDay
-                  ? 'Выбран 1 день · нажми другую дату для периода'
-                  : `Период: ${spanDays} дн. · записей: ${stats.count}`}
-            </p>
-          </div>
-        </div>
-
-        <Button
-          variant="ghost"
-          size="icon"
-          className="h-9 w-9 shrink-0 text-muted-foreground hover:text-foreground"
-          aria-label="Сбросить на последние 7 дней"
-          onClick={() => applyPreset(7)}
-        >
-          <RotateCcw className="h-4 w-4" />
-        </Button>
-      </div>
-
-      {/* Quick Multi-Day Presets */}
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-        {[
-          { label: '7 дней', days: 7 },
-          { label: '14 дней', days: 14 },
-          { label: '30 дней', days: 30 },
-          { label: '90 дней', days: 90 },
-          { label: '180 дней', days: 180 },
-        ].map((p) => {
-          const isActive = !isSelectingSecond && rangeTo === today && spanDays === p.days;
-          return (
-            <button
-              key={p.days}
-              type="button"
-              onClick={() => applyPreset(p.days)}
-              className={`shrink-0 rounded-md border px-3 py-1.5 text-xs font-medium transition-colors tabular-nums ${
-                isActive
-                  ? 'border-primary/40 bg-primary/15 text-primary'
-                  : 'border-border bg-card text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              {p.label}
-            </button>
-          );
-        })}
-      </div>
+      {/* Pro 1x/day Full Nutrition & Progress Report */}
+      <DailyProgressReportCard
+        timezone={
+          profile?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Kyiv'
+        }
+      />
 
       {/* Horizontally Swipeable 12-Month Calendar (Zero Arrows!) */}
       <Card className="p-0 overflow-hidden">
         <div
           ref={monthsScrollerRef}
+          onScroll={handleMonthsScroll}
           className="flex overflow-x-auto no-scrollbar snap-x snap-mandatory scroll-smooth"
         >
           {months.map((m) => (
             <div key={m.key} className="w-full shrink-0 snap-center p-3 space-y-2.5">
               <div className="flex items-center justify-between px-1">
                 <h2 className="text-sm font-semibold text-foreground">{m.title}</h2>
-                <span className="text-[11px] text-muted-foreground">Свайп ← →</span>
+                <span className="text-[11px] text-muted-foreground">
+                  {loadingMonths[m.key] ? 'Загрузка…' : 'Свайп ← →'}
+                </span>
               </div>
 
               <div className="grid grid-cols-7">
@@ -254,7 +257,7 @@ export function HistoryPage({ onSelectDay }: HistoryPageProps) {
                 {m.cells.map((cell, idx) => {
                   if (!cell) return <div key={`empty-${m.key}-${idx}`} className="h-10" />;
                   const colIndex = idx % 7;
-                  const data = monthByDate.get(cell.iso);
+                  const data = historyByDate[cell.iso];
                   const hasActivity = Boolean(data && (data.eaten_kcal > 0 || data.burned_kcal > 0));
                   const deficit = data ? tdee + data.burned_kcal - data.eaten_kcal : 0;
 
@@ -360,7 +363,7 @@ export function HistoryPage({ onSelectDay }: HistoryPageProps) {
             variant="ghost"
             size="sm"
             className="h-7 px-2 text-destructive hover:text-destructive"
-            onClick={() => void fetchRangeHistory(rangeFrom, rangeTo)}
+            onClick={() => void ensureRangeLoaded(rangeFrom, rangeTo, { force: true })}
           >
             <RefreshCw className="h-3.5 w-3.5" />
             Повторить
@@ -547,6 +550,52 @@ export function HistoryPage({ onSelectDay }: HistoryPageProps) {
                     })}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* Paginated Days Breakdown */}
+            {daysDesc.length > 0 && (
+              <div className="space-y-2 pt-3 border-t border-border/60">
+                <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                  <span>Дни в выбранном периоде</span>
+                  <span className="font-mono tabular-nums">{daysDesc.length}</span>
+                </div>
+                <div className="divide-y divide-border/50 rounded-lg border border-border/70 bg-background/50 overflow-hidden">
+                  {pagedDays.map((d) => {
+                    const def = Math.round(tdee + d.burned_kcal - d.eaten_kcal);
+                    return (
+                      <button
+                        key={d.date}
+                        type="button"
+                        onClick={() => onSelectDay(d.date)}
+                        className="w-full px-3 py-2.5 flex items-center justify-between gap-2 text-left hover:bg-secondary/50 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-foreground">
+                            {formatHumanDate(d.date)}
+                          </p>
+                          <p className="text-[11px] font-mono tabular-nums text-muted-foreground">
+                            Б {Math.round(d.protein_g)} · Ж {Math.round(d.fat_g)} · У {Math.round(d.carbs_g)} г
+                          </p>
+                        </div>
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <p className="text-xs font-semibold text-foreground">
+                            {Math.round(d.eaten_kcal)} ккал
+                          </p>
+                          <p className={`text-[10px] ${def >= 0 ? 'text-primary' : 'text-destructive'}`}>
+                            {def >= 0 ? `−${def}` : `+${Math.abs(def)}`}
+                          </p>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <Pagination
+                  page={daysPage}
+                  totalItems={daysDesc.length}
+                  pageSize={DAYS_PAGE_SIZE}
+                  onPageChange={setDaysPage}
+                />
               </div>
             )}
           </>

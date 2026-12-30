@@ -54,6 +54,9 @@ services:
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       APP_RELEASE_ID: ${APP_RELEASE_ID:-2026-12-27-r1}
       MCP_SERVICE_URL: http://mcp-service:8084
+      COACH_AUDIO_DIR: /data/coach-audio
+    volumes:
+      - coach-audio:/data/coach-audio
     depends_on:
       postgres:
         condition: service_healthy
@@ -71,6 +74,7 @@ services:
     restart: unless-stopped
     environment:
       DIARY_SERVICE_URL: http://diary-service:8082
+      AUTH_SERVICE_URL: http://auth-service:8081
       OFF_USER_AGENT: ${OFF_USER_AGENT:-CaloriCheck/1.0 (local-selfhosted)}
       USDA_API_KEY: ${USDA_API_KEY:-DEMO_KEY}
     depends_on:
@@ -96,6 +100,7 @@ services:
       WHISPER_DEVICE: ${WHISPER_DEVICE:-cpu}
       WHISPER_COMPUTE_TYPE: ${WHISPER_COMPUTE_TYPE:-int8}
       DIARY_SERVICE_URL: http://diary-service:8082
+      AUTH_SERVICE_URL: http://auth-service:8081
       MCP_SERVICE_URL: http://mcp-service:8084/mcp
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -168,3 +173,4 @@ services:
 volumes:
   pgdata:
   whisper-cache:
+  coach-audio:

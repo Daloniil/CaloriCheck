@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
-import { Bell, CalendarDays, History, SlidersHorizontal, Smartphone } from 'lucide-react';
+import { CalendarDays, History, SlidersHorizontal, Smartphone } from 'lucide-react';
 import { useSessionStore } from '@/entities/session/model/store';
 import { useDiaryStore } from '@/entities/diary/model/store';
 import { useVoiceQueueStore } from '@/entities/diary/model/voiceQueue';
+import { useSubscriptionStore } from '@/entities/subscription/model/store';
+import { useCoachStore } from '@/entities/coach/model/store';
 import { AuthPage } from '@/pages/AuthPage/AuthPage';
 import { DashboardPage } from '@/pages/DashboardPage/DashboardPage';
 import { HistoryPage } from '@/pages/HistoryPage/HistoryPage';
 import { NotificationsPage } from '@/pages/NotificationsPage/NotificationsPage';
 import { ProfilePage } from '@/pages/ProfilePage/ProfilePage';
 import { BackgroundStatusBar } from '@/widgets/BackgroundStatusBar/BackgroundStatusBar';
+import { CoachUpsellBanner } from '@/widgets/CoachUpsellBanner/CoachUpsellBanner';
 import { PwaOnboardingBanner } from '@/widgets/PwaOnboardingBanner/PwaOnboardingBanner';
+import { SubscriptionModal } from '@/widgets/SubscriptionModal/SubscriptionModal';
 import { VoiceDock } from '@/widgets/VoiceDock/VoiceDock';
 import { ConfirmEntryDialog } from '@/features/confirm-ai-entry/ui/ConfirmEntryDialog';
 import { getNotificationPermission, subscribeToWebPush } from '@/shared/lib/notifications';
@@ -32,20 +36,35 @@ export function App() {
     }
   }, [token]);
 
-  // Silently refresh current day & flush any offline voice queue whenever user returns or regains network
+  useEffect(() => {
+    if (!token) return;
+    void useSubscriptionStore.getState().fetchSubscription();
+    void useCoachStore.getState().fetchConversations();
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('subscription') === '1') {
+      useSubscriptionStore.getState().openPaywall();
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [token]);
+
+  // Silently refresh current day, resume active AI jobs & flush any offline voice queue
   useEffect(() => {
     if (!token) return;
     const queue = useVoiceQueueStore.getState();
     void queue.syncOfflineCount();
     void queue.flushOfflineQueue();
+    void queue.resumeActiveJobs();
 
     const onOnline = () => {
       void useVoiceQueueStore.getState().flushOfflineQueue();
+      void useVoiceQueueStore.getState().resumeActiveJobs();
     };
     const onVisible = () => {
       if (document.visibilityState === 'visible') {
         void useDiaryStore.getState().fetchDay();
         void useVoiceQueueStore.getState().flushOfflineQueue();
+        void useVoiceQueueStore.getState().resumeActiveJobs();
+        void useSubscriptionStore.getState().fetchSubscription();
       }
     };
     window.addEventListener('online', onOnline);
@@ -97,72 +116,67 @@ export function App() {
             <img src="/icon-192.png" alt="CaloriCheck" className="h-8 w-8 rounded-lg object-cover border border-primary/25" />
           </button>
 
-          <nav aria-label="Основная навигация" className="flex items-center gap-1.5">
+          <nav
+            aria-label="Навигация по страницам"
+            className="flex items-center gap-1 rounded-lg border border-border/80 bg-card/80 p-1"
+          >
             <button
               type="button"
-              aria-label="Дневник"
               aria-current={tab === 'today' ? 'page' : undefined}
               onClick={() => setTab('today')}
-              className={`inline-flex h-10 w-11 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 tab === 'today'
                   ? 'bg-secondary text-primary border border-primary/25'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
               }`}
             >
-              <CalendarDays className="h-[18px] w-[18px]" />
+              <CalendarDays className="h-3.5 w-3.5 shrink-0" />
+              <span>Дневник</span>
             </button>
             <button
               type="button"
-              aria-label="История"
               aria-current={tab === 'history' ? 'page' : undefined}
               onClick={() => setTab('history')}
-              className={`inline-flex h-10 w-11 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+              className={`inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                 tab === 'history'
                   ? 'bg-secondary text-primary border border-primary/25'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
               }`}
             >
-              <History className="h-[18px] w-[18px]" />
+              <History className="h-3.5 w-3.5 shrink-0" />
+              <span>История</span>
             </button>
             <button
               type="button"
-              aria-label={unreadCount > 0 ? `События (${unreadCount} новых)` : 'События'}
-              aria-current={tab === 'notifications' ? 'page' : undefined}
-              onClick={() => setTab('notifications')}
-              className={`relative inline-flex h-10 w-11 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                tab === 'notifications'
+              aria-current={tab === 'profile' || tab === 'notifications' ? 'page' : undefined}
+              onClick={() => setTab('profile')}
+              className={`relative inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                tab === 'profile' || tab === 'notifications'
                   ? 'bg-secondary text-primary border border-primary/25'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
+                  : 'text-muted-foreground hover:text-foreground border border-transparent'
               }`}
             >
               <span className="relative">
-                <Bell className="h-[18px] w-[18px]" />
+                <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
                 {unreadCount > 0 && (
-                  <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full bg-primary ring-2 ring-background" />
+                  <span className="absolute -top-1 -right-1 h-1.5 w-1.5 rounded-full bg-primary ring-2 ring-card" />
                 )}
               </span>
-            </button>
-            <button
-              type="button"
-              aria-label="Профиль"
-              aria-current={tab === 'profile' ? 'page' : undefined}
-              onClick={() => setTab('profile')}
-              className={`inline-flex h-10 w-11 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
-                tab === 'profile'
-                  ? 'bg-secondary text-primary border border-primary/25'
-                  : 'text-muted-foreground hover:text-foreground hover:bg-secondary/50'
-              }`}
-            >
-              <SlidersHorizontal className="h-[18px] w-[18px]" />
+              <span>Профиль</span>
             </button>
           </nav>
         </div>
       </header>
 
-      <BackgroundStatusBar onOpenNotifications={() => setTab('notifications')} />
+      <BackgroundStatusBar
+        currentTab={tab}
+        onOpenNotifications={() => setTab('notifications')}
+        onOpenHistory={() => setTab('history')}
+      />
 
       <main className="mx-auto max-w-lg px-4 pt-4">
         <PwaOnboardingBanner />
+        <CoachUpsellBanner />
         {tab === 'today' && <DashboardPage />}
         {tab === 'history' && (
           <HistoryPage
@@ -174,13 +188,16 @@ export function App() {
         )}
         {tab === 'notifications' && (
           <NotificationsPage
+            onBack={() => setTab('profile')}
             onSelectDay={(date) => {
               setSelectedDate(date);
               setTab('today');
             }}
           />
         )}
-        {tab === 'profile' && <ProfilePage />}
+        {tab === 'profile' && (
+          <ProfilePage onOpenNotifications={() => setTab('notifications')} />
+        )}
       </main>
 
       {/* Global Voice Orb — ALWAYS accessible on every screen */}
@@ -194,6 +211,8 @@ export function App() {
         onCancel={() => setPendingDraft(null)}
         onConfirm={confirmDraft}
       />
+
+      <SubscriptionModal />
 
       {/* Portrait-only lock overlay for mobile phones (including iOS PWA) */}
       <div

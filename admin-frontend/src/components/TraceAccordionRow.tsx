@@ -123,31 +123,31 @@ function isEmptyPayload(p: unknown): boolean {
 function StatusBadge({ status }: { status: string }) {
   if (status === 'done' || status === 'ok') {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-300">
-        <CheckCircle2 className="h-3 w-3" />
+      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-0.5 text-xs font-semibold text-emerald-300">
+        <CheckCircle2 className="h-3.5 w-3.5" />
         {status === 'done' ? 'Готово' : 'OK'}
       </span>
     );
   }
   if (status === 'processing') {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-sky-300">
-        <Loader2 className="h-3 w-3 animate-spin" />
+      <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/15 px-2.5 py-0.5 text-xs font-semibold text-sky-300">
+        <Loader2 className="h-3.5 w-3.5 animate-spin" />
         В работе
       </span>
     );
   }
   if (status === 'clarify' || status === 'warn') {
     return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
-        <AlertCircle className="h-3 w-3" />
+      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-xs font-semibold text-amber-300">
+        <AlertCircle className="h-3.5 w-3.5" />
         {status === 'clarify' ? 'Уточнение' : 'Правки'}
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-red-300">
-      <AlertCircle className="h-3 w-3" />
+    <span className="inline-flex items-center gap-1 rounded-full border border-red-500/30 bg-red-500/15 px-2.5 py-0.5 text-xs font-semibold text-red-300">
+      <AlertCircle className="h-3.5 w-3.5" />
       Ошибка
     </span>
   );
@@ -164,9 +164,9 @@ function CopyButton({ text, label = 'Копировать' }: { text: string; la
         setCopied(true);
         window.setTimeout(() => setCopied(false), 1500);
       }}
-      className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] text-slate-400 hover:bg-[#1a2234] hover:text-emerald-300 transition-colors"
+      className="inline-flex h-8 items-center gap-1.5 rounded-md px-2.5 text-xs text-slate-300 hover:bg-[#1a2234] hover:text-emerald-300 transition-colors"
     >
-      {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
+      {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
       {copied ? 'Скопировано' : label}
     </button>
   );
@@ -492,8 +492,9 @@ export function TraceAccordionRow({ trace }: TraceAccordionRowProps) {
       {/* Accordion Header — FULL readable user speech, never truncated into 1 line */}
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => void toggle()}
-        className="w-full px-4 py-3.5 text-left space-y-2.5"
+        className="w-full px-5 py-4 text-left space-y-2.5"
       >
         {/* Top Meta Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -508,12 +509,12 @@ export function TraceAccordionRow({ trace }: TraceAccordionRowProps) {
               {formatTime(trace.started_at)}
             </span>
             {trace.username && (
-              <span className="rounded bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 text-[11px] font-medium text-sky-300">
+              <span className="rounded-md bg-sky-500/10 border border-sky-500/20 px-2 py-0.5 text-xs font-medium text-sky-300">
                 @{trace.username}
               </span>
             )}
             {trace.model && (
-              <span className="hidden md:inline-block rounded bg-[#161d2c] px-2 py-0.5 font-mono text-[11px] text-slate-400">
+              <span className="hidden md:inline-block rounded-md bg-[#161d2c] px-2 py-0.5 font-mono text-xs text-slate-400">
                 {trace.model}
               </span>
             )}
@@ -523,8 +524,8 @@ export function TraceAccordionRow({ trace }: TraceAccordionRowProps) {
             <span className="text-slate-400">
               Шагов: <strong className="text-slate-100">{trace.step_count}</strong>
             </span>
-            <span className="inline-flex items-center gap-1 rounded bg-[#0a0e16] border border-[#1d2536] px-2 py-0.5 font-mono text-xs text-slate-200">
-              <Clock className="h-3 w-3 text-emerald-400" />
+            <span className="inline-flex items-center gap-1.5 rounded-md bg-[#0a0e16] border border-[#1d2536] px-2.5 py-1 font-mono text-xs text-slate-200">
+              <Clock className="h-3.5 w-3.5 text-emerald-400" />
               {trace.total_duration_ms > 0 ? formatDuration(trace.total_duration_ms) : '—'}
             </span>
           </div>

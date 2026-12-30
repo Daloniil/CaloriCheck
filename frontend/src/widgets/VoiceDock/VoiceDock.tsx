@@ -1,9 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Mic, X } from 'lucide-react';
+import { Check, Lock, Mic, Sparkles, X } from 'lucide-react';
 import { useVoiceCapture } from '@/features/voice-capture/model/useVoiceCapture';
 import { useVoiceQueueStore } from '@/entities/diary/model/voiceQueue';
+import { useSubscriptionStore } from '@/entities/subscription/model/store';
+import { useCoachStore } from '@/entities/coach/model/store';
 import { requestNotificationPermission } from '@/shared/lib/notifications';
 import { Button } from '@/shared/ui/button';
+import { FreeMicIcon } from '@/shared/ui/mic-icons';
+import { CoachChatModal } from '@/widgets/CoachChat/CoachChatModal';
 
 interface VoiceDockProps {
   timezone: string;
@@ -28,10 +32,30 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
     stopRecording,
   } = useVoiceCapture();
   const submitVoiceBlob = useVoiceQueueStore((s) => s.submitVoiceBlob);
+  const subscription = useSubscriptionStore((s) => s.subscription);
+  const openPaywall = useSubscriptionStore((s) => s.openPaywall);
+  const coachConversationsCount = useCoachStore((s) => s.conversations.length);
+  const isPro = Boolean(subscription?.is_pro);
+
+  const [coachOpen, setCoachOpen] = useState(false);
   const [quickReady, setQuickReady] = useState(false);
   const [closingMode, setClosingMode] = useState<'none' | 'confirm' | 'fly' | 'cancel'>('none');
   const quickTriggeredRef = useRef(false);
   const closeTimersRef = useRef<number[]>([]);
+
+  const hasCoachHistory = coachConversationsCount > 0;
+
+  const handleRecordClick = () => {
+    void startRecording();
+  };
+
+  const handleCoachClick = () => {
+    if (isPro || hasCoachHistory) {
+      setCoachOpen(true);
+    } else {
+      openPaywall();
+    }
+  };
 
   const isRecording = status === 'recording';
   const isDoneFlow = closingMode === 'confirm' || closingMode === 'fly';
@@ -132,8 +156,8 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
 
   return (
     <>
-      {/* Minimalist bottom floating voice trigger with soft scrim */}
-      <div className="fixed bottom-0 inset-x-0 z-40 pointer-events-none bg-gradient-to-t from-background via-background/85 to-transparent pb-[max(1rem,env(safe-area-inset-bottom))] pt-8 px-4">
+      {/* Minimalist bottom floating unified voice orb + mode pill */}
+      <div className="fixed bottom-0 inset-x-0 z-40 pointer-events-none bg-gradient-to-t from-background via-background/85 to-transparent pb-[max(0.85rem,env(safe-area-inset-bottom))] pt-8 px-4">
         <div className="mx-auto max-w-lg flex flex-col items-center gap-2">
           {error && !isRecording && (
             <div
@@ -152,19 +176,78 @@ export function VoiceDock({ timezone, weightKg }: VoiceDockProps) {
             </div>
           )}
 
-          <button
-            type="button"
-            onClick={() => void startRecording()}
-            aria-label="Записать голос"
-            className="pointer-events-auto group relative flex h-16 w-16 items-center justify-center rounded-full border border-primary/45 bg-card/95 backdrop-blur-md text-primary shadow-[0_8px_32px_rgba(34,229,139,0.22)] transition-transform active:scale-95 hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          >
-            <span className="absolute inset-0 rounded-full border border-primary/20 animate-orb-breathe" />
-            <span className="relative flex h-12 w-12 items-center justify-center rounded-full bg-primary text-primary-foreground">
-              <Mic className="h-5 w-5" />
-            </span>
-          </button>
+          {/* Spatially separated dock: Center Green Mic Orb + Bottom-Right Blue AI Orb */}
+          <div className="relative w-full flex items-center justify-center">
+            {/* Center: Primary Green Voice Recording Orb */}
+            <button
+              type="button"
+              onClick={handleRecordClick}
+              aria-label="Записать еду или тренировку голосом"
+              title="Записать голосом"
+              className={`pointer-events-auto group relative flex h-16 w-16 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                isRecording
+                  ? 'border-destructive/70 bg-destructive/20 shadow-[0_0_28px_rgba(239,68,68,0.42)]'
+                  : 'border-primary/55 bg-background/90 shadow-[0_0_28px_rgba(34,229,139,0.32)] hover:border-primary'
+              }`}
+            >
+              <span
+                className={`absolute inset-0 rounded-full border animate-orb-breathe ${
+                  isRecording ? 'border-destructive/40' : 'border-primary/25'
+                }`}
+              />
+              <span
+                className={`relative flex h-12 w-12 items-center justify-center rounded-full transition-transform group-hover:scale-[1.04] ${
+                  isRecording
+                    ? 'bg-destructive text-white'
+                    : 'bg-primary text-primary-foreground'
+                }`}
+              >
+                <FreeMicIcon state={isRecording ? 'recording' : 'idle'} className="h-5 w-5" />
+              </span>
+            </button>
+
+            {/* Bottom-Right: Dedicated Blue AI Coach FAB (Sparkles icon — clearly AI, not a 2nd mic) */}
+            <button
+              type="button"
+              onClick={handleCoachClick}
+              aria-label={
+                isPro
+                  ? 'Открыть AI-Коуча'
+                  : hasCoachHistory
+                    ? 'Открыть историю AI-Коуча (только чтение)'
+                    : 'AI-Коуч (Pro)'
+              }
+              title={isPro ? 'AI-Коуч' : 'AI-Коуч (Pro)'}
+              className={`pointer-events-auto absolute right-0 bottom-5 group flex h-12 w-12 items-center justify-center rounded-full border transition-all active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                isPro
+                  ? 'border-sky-400/65 bg-gradient-to-br from-sky-400 to-blue-600 text-white shadow-[0_6px_24px_rgba(56,189,248,0.38)] hover:brightness-110'
+                  : 'border-sky-400/40 bg-card/95 backdrop-blur-md text-sky-400 shadow-[0_6px_20px_rgba(0,0,0,0.45)] hover:border-sky-400/70'
+              }`}
+            >
+              <Sparkles className="h-5 w-5 transition-transform group-hover:scale-110" />
+              {!isPro && !hasCoachHistory && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-sky-400/50 bg-background text-sky-400 shadow-xs"
+                >
+                  <Lock className="h-2.5 w-2.5" />
+                </span>
+              )}
+            </button>
+          </div>
         </div>
       </div>
+
+      <CoachChatModal
+        open={coachOpen}
+        timezone={timezone}
+        readOnly={!isPro}
+        onOpenPaywall={() => {
+          setCoachOpen(false);
+          openPaywall();
+        }}
+        onClose={() => setCoachOpen(false)}
+      />
 
       {/* Calm, Organic Conversational Voice Orb Overlay — 2-phase cinematic glide-out to main screen */}
       {showOverlay && (

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"log"
 	"net"
@@ -24,50 +23,6 @@ type statusRecorder struct {
 func (sr *statusRecorder) WriteHeader(code int) {
 	sr.status = code
 	sr.ResponseWriter.WriteHeader(code)
-}
-
-type logPayload struct {
-	Service    string `json:"service"`
-	Level      string `json:"level"`
-	Message    string `json:"message"`
-	Method     string `json:"method"`
-	Path       string `json:"path"`
-	StatusCode int    `json:"status_code"`
-	DurationMs int    `json:"duration_ms"`
-	UserID     string `json:"user_id,omitempty"`
-}
-
-var logQueue = make(chan logPayload, 512)
-
-func startLogShipper(diaryBaseURL string) {
-	client := &http.Client{
-		Timeout: 2 * time.Second,
-		Transport: &http.Transport{
-			MaxIdleConns:        32,
-			MaxIdleConnsPerHost: 16,
-			IdleConnTimeout:     90 * time.Second,
-		},
-	}
-	endpoint := strings.TrimRight(diaryBaseURL, "/") + "/internal/logs"
-	go func() {
-		for entry := range logQueue {
-			b, err := json.Marshal(entry)
-			if err != nil {
-				continue
-			}
-			resp, err := client.Post(endpoint, "application/json", bytes.NewReader(b))
-			if err == nil {
-				resp.Body.Close()
-			}
-		}
-	}()
-}
-
-func emitLogAsync(entry logPayload) {
-	select {
-	case logQueue <- entry:
-	default:
-	}
 }
 
 // High-throughput reverse proxy with generous keep-alive connection pooling
@@ -193,6 +148,13 @@ func withRateLimitAndBodyCap(rl *ipRateLimiter, next http.Handler) http.Handler 
 					_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many auth requests, try again shortly"})
 					return
 				}
+			case path == "/api/gift-codes/redeem":
+				if !rl.allow("gift:"+ip, 5, time.Minute) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "Слишком много попыток ввода гифт-кода. Попробуйте через минуту."})
+					return
+				}
 			case strings.HasPrefix(path, "/api/ai/parse"):
 				if !rl.allow("ai:"+ip, 25, time.Minute) {
 					w.Header().Set("Content-Type", "application/json")
@@ -211,7 +173,7 @@ func withRateLimitAndBodyCap(rl *ipRateLimiter, next http.Handler) http.Handler 
 
 			// Enforce request body size limits (15 MB for audio uploads, 1 MB for JSON APIs)
 			maxBytes := int64(1 << 20)
-			if path == "/api/ai/parse-voice" {
+			if path == "/api/ai/parse-voice" || strings.HasPrefix(path, "/api/ai/coach/") {
 				maxBytes = 15 << 20
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
@@ -228,23 +190,6 @@ func withLogging(next http.Handler) http.Handler {
 			next.ServeHTTP(rec, r)
 			dur := int(time.Since(start).Milliseconds())
 			log.Printf("%s %s -> %d (%dms)", r.Method, r.URL.Path, rec.status, dur)
-
-			level := "info"
-			if rec.status >= 500 {
-				level = "error"
-			} else if rec.status >= 400 {
-				level = "warn"
-			}
-			emitLogAsync(logPayload{
-				Service:    "api-gateway",
-				Level:      level,
-				Message:    r.Method + " " + r.URL.Path,
-				Method:     r.Method,
-				Path:       r.URL.Path,
-				StatusCode: rec.status,
-				DurationMs: dur,
-				UserID:     r.Header.Get("X-User-ID"),
-			})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -320,7 +265,6 @@ func main() {
 		}
 	}
 
-	startLogShipper(diaryURL)
 	limiter := newIPRateLimiter()
 
 	authProxy := mustProxy(envOr("AUTH_SERVICE_URL", "http://auth-service:8081"))
@@ -353,6 +297,10 @@ func main() {
 	// Protected API routes
 	mux.Handle("/api/profile", requireJWT(jwtSecret, authProxy))
 	mux.Handle("/api/profile/", requireJWT(jwtSecret, authProxy))
+	mux.Handle("/api/me/", requireJWT(jwtSecret, diaryProxy))
+	mux.Handle("/api/billing/", requireJWT(jwtSecret, diaryProxy))
+	mux.Handle("/api/gift-codes/", requireJWT(jwtSecret, diaryProxy))
+	mux.Handle("/api/coach/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/diary/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/foods/", requireJWT(jwtSecret, diaryProxy))
 	mux.Handle("/api/ai/", requireJWT(jwtSecret, aiProxy))

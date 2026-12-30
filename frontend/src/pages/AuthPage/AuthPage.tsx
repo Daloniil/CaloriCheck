@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Lock, User } from 'lucide-react';
+import { Lock, Mail, User } from 'lucide-react';
 import { useSessionStore } from '@/entities/session/model/store';
 import { Button } from '@/shared/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/shared/ui/card';
@@ -9,7 +9,8 @@ import { WheelPicker } from '@/shared/ui/wheel-picker';
 export function AuthPage() {
   const { login, register } = useSessionStore();
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [username, setUsername] = useState('');
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [age, setAge] = useState(25);
   const [heightCm, setHeightCm] = useState(178);
@@ -29,11 +30,12 @@ export function AuthPage() {
     setIsSubmitting(true);
     try {
       if (mode === 'login') {
-        await login(username, password);
+        await login(email.trim(), password);
       } else {
         const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'Europe/Kyiv';
         await register({
-          username,
+          email: email.trim(),
+          name: name.trim(),
           password,
           age,
           height_cm: heightCm,
@@ -99,17 +101,40 @@ export function AuthPage() {
           </CardHeader>
           <CardContent>
             <form onSubmit={handleSubmit} className="space-y-4">
+              {mode === 'register' && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="auth-name">Имя</Label>
+                  <div className="relative">
+                    <User className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
+                    <Input
+                      id="auth-name"
+                      type="text"
+                      autoComplete="name"
+                      className="pl-9"
+                      placeholder="Как к вам обращаться"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      required
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="space-y-1.5">
-                <Label htmlFor="auth-username">Логин</Label>
+                <Label htmlFor="auth-email">{mode === 'login' ? 'Почта или логин' : 'Почта'}</Label>
                 <div className="relative">
-                  <User className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
+                  <Mail className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
                   <Input
-                    id="auth-username"
-                    autoComplete="username"
+                    id="auth-email"
+                    type={mode === 'register' ? 'email' : 'text'}
+                    inputMode="email"
+                    autoCapitalize="none"
+                    autoCorrect="off"
+                    autoComplete={mode === 'register' ? 'email' : 'username'}
                     className="pl-9"
-                    placeholder="Введите логин"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder={mode === 'register' ? 'name@example.com' : 'Введите почту или логин'}
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
                     required
                   />
                 </div>
@@ -124,9 +149,10 @@ export function AuthPage() {
                     type="password"
                     autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
                     className="pl-9"
-                    placeholder="Введите пароль"
+                    placeholder={mode === 'register' ? 'Минимум 4 символа' : 'Введите пароль'}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
+                    minLength={mode === 'register' ? 4 : undefined}
                     required
                   />
                 </div>

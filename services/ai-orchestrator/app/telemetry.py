@@ -35,36 +35,6 @@ def _safe_json(value: Any, max_chars: int = 12000) -> Any:
         return {"raw": str(value)[:max_chars]}
 
 
-async def emit_log(
-    level: str,
-    message: str,
-    *,
-    method: str = "",
-    path: str = "",
-    status_code: int = 0,
-    duration_ms: int = 0,
-    user_id: str = "",
-    trace_id: str = "",
-    metadata: dict[str, Any] | None = None,
-) -> None:
-    payload = {
-        "service": "ai-orchestrator",
-        "level": level,
-        "message": message,
-        "method": method,
-        "path": path,
-        "status_code": status_code,
-        "duration_ms": duration_ms,
-        "user_id": user_id,
-        "trace_id": trace_id,
-        "metadata": _safe_json(metadata or {}),
-    }
-    try:
-        await _get_client().post(f"{DIARY_SERVICE_URL}/internal/logs", json=payload)
-    except Exception as exc:
-        logger.debug("emit_log skipped: %s", exc)
-
-
 class TraceRecorder:
     """Best-effort step-by-step recorder using pooled keep-alive HTTP connections."""
 

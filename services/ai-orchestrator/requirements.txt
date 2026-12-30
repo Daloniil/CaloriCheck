@@ -9,3 +9,4 @@ langchain-core==0.3.51
 langchain-openai==0.3.12
 langgraph==0.3.27
 langchain-mcp-adapters>=0.1.7,<0.2.0
+edge-tts>=7.0.0

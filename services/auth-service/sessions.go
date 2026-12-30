@@ -61,13 +61,13 @@ func (s *Server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 	var u User
 	err := s.db.QueryRow(r.Context(), `
-		SELECT u.id::text, u.username
+		SELECT u.id::text, u.username, COALESCE(u.email, ''), COALESCE(u.name, '')
 		FROM user_sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.refresh_token_hash = $1
 		  AND s.revoked_at IS NULL
 		  AND s.expires_at > NOW()
-	`, hash).Scan(&u.ID, &u.Username)
+	`, hash).Scan(&u.ID, &u.Username, &u.Email, &u.Name)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "invalid or expired refresh token")
 		return
@@ -112,6 +112,5 @@ func (s *Server) handleLogoutAll(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to revoke sessions")
 		return
 	}
-	emitAuthLog("info", "revoked all sessions", "POST", "/api/auth/logout-all", http.StatusOK, userID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": tag.RowsAffected()})
 }

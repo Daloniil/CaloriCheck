@@ -1,344 +1,301 @@
-import { useCallback, useEffect, useState } from 'react';
-import {
-  Activity,
-  Cpu,
-  LogOut,
-  RefreshCw,
-  ScrollText,
-  Search,
-  ShieldCheck,
-} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   apiFetch,
   getToken,
   setToken,
+  type AdminSection,
+  type AdminSummary,
+  type AdminUserItem,
   type LLMTrace,
-  type OverviewData,
-  type ServiceLogEntry,
+  type PaginatedTracesResponse,
+  type PaginatedUsersResponse,
+  type TraceStats,
+  type UserStats,
 } from './api';
-import { TraceAccordionRow } from './components/TraceAccordionRow';
-import { LogsPanel } from './components/LogsPanel';
-import { OverviewPanel } from './components/OverviewPanel';
+import { useDebouncedValue } from './hooks/useDebouncedValue';
+import { LoginView } from './components/Layout/LoginView';
+import { Sidebar } from './components/Layout/Sidebar';
+import { TopBar } from './components/Layout/TopBar';
+import { TracesPage } from './components/Traces/TracesPage';
+import { UsersPage } from './components/Users/UsersPage';
+import { GiftCodesPage } from './components/GiftCodes/GiftCodesPage';
 
-type Tab = 'traces' | 'logs' | 'overview';
+const VALID_SECTIONS: AdminSection[] = ['traces', 'users', 'gifts'];
 
-function LoginView({ onSuccess }: { onSuccess: () => void }) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setBusy(true);
-    setError(null);
-    try {
-      const res = await fetch('/api/admin/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Неверный логин или пароль');
-      }
-      setToken(data.access_token);
-      onSuccess();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ошибка входа');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="min-h-screen flex items-center justify-center px-4 bg-[#090b0f]">
-      <form
-        onSubmit={submit}
-        className="w-full max-w-sm rounded-xl border border-[#1c2333] bg-[#10141c] p-6 space-y-4"
-      >
-        <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/15 text-emerald-400">
-            <ShieldCheck className="h-5 w-5" />
-          </div>
-          <div>
-            <h1 className="text-base font-semibold text-slate-100">CaloriCheck Admin</h1>
-            <p className="text-xs text-slate-400">Observability · Logs · LLM Traces</p>
-          </div>
-        </div>
-
-        <div className="space-y-3">
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">Логин</label>
-            <input
-              type="text"
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              placeholder="Логин администратора"
-              className="w-full rounded-md border border-[#232c3f] bg-[#090b0f] px-3 py-2 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
-            />
-          </div>
-          <div>
-            <label className="block text-xs text-slate-400 mb-1">Пароль</label>
-            <input
-              type="password"
-              required
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              className="w-full rounded-md border border-[#232c3f] bg-[#090b0f] px-3 py-2 text-sm text-slate-100 focus:border-emerald-500/60 focus:outline-none"
-            />
-          </div>
-        </div>
-
-        {error && (
-          <p className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
-            {error}
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={busy}
-          className="w-full rounded-md bg-emerald-500 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-60 transition-colors"
-        >
-          {busy ? 'Вход...' : 'Войти в админку'}
-        </button>
-      </form>
-    </div>
-  );
+function readInitialSection(): AdminSection {
+  const hash = window.location.hash.replace(/^#/, '') as AdminSection;
+  return VALID_SECTIONS.includes(hash) ? hash : 'traces';
 }
 
 export function App() {
   const [authed, setAuthed] = useState(() => Boolean(getToken()));
-  const [tab, setTab] = useState<Tab>('traces');
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [section, setSection] = useState<AdminSection>(readInitialSection);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const [overview, setOverview] = useState<OverviewData | null>(null);
+  // Global lightweight summary (for sidebar badges, server-calculated)
+  const [summary, setSummary] = useState<AdminSummary | null>(null);
+
+  // Traces state (lazy-loaded only when section === 'traces')
   const [traces, setTraces] = useState<LLMTrace[]>([]);
+  const [traceStats, setTraceStats] = useState<TraceStats | null>(null);
+  const [tracesTotal, setTracesTotal] = useState(0);
+  const [tracesLimit, setTracesLimit] = useState(25);
+  const [tracesOffset, setTracesOffset] = useState(0);
+  const [tracesLoading, setTracesLoading] = useState(false);
   const [traceStatus, setTraceStatus] = useState('');
   const [traceSearch, setTraceSearch] = useState('');
+  const [traceUserId, setTraceUserId] = useState('');
+  const [traceUsername, setTraceUsername] = useState('');
+  const debouncedTraceSearch = useDebouncedValue(traceSearch, 300);
 
-  const [logs, setLogs] = useState<ServiceLogEntry[]>([]);
-  const [logService, setLogService] = useState('');
-  const [logLevel, setLogLevel] = useState('');
-  const [logSearch, setLogSearch] = useState('');
+  // Users state (lazy-loaded only when section === 'users')
+  const [users, setUsers] = useState<AdminUserItem[]>([]);
+  const [userStats, setUserStats] = useState<UserStats | null>(null);
+  const [usersTotal, setUsersTotal] = useState(0);
+  const [usersLimit, setUsersLimit] = useState(25);
+  const [usersOffset, setUsersOffset] = useState(0);
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [userSearch, setUserSearch] = useState('');
+  const [userLlmFilter, setUserLlmFilter] = useState('all');
+  const [userPlanFilter, setUserPlanFilter] = useState('all');
+  const [userActivityFilter, setUserActivityFilter] = useState('all');
+  const [userSortBy, setUserSortBy] = useState('last_active');
+  const debouncedUserSearch = useDebouncedValue(userSearch, 300);
 
-  const loadData = useCallback(async () => {
+  const abortRef = useRef<AbortController | null>(null);
+
+  const selectSection = useCallback((next: AdminSection) => {
+    setSection(next);
+    if (window.location.hash !== `#${next}`) {
+      window.history.replaceState(null, '', `#${next}`);
+    }
+  }, []);
+
+  // Reset pagination to page 1 when filters change
+  useEffect(() => {
+    setTracesOffset(0);
+  }, [traceStatus, debouncedTraceSearch, traceUserId, tracesLimit]);
+
+  useEffect(() => {
+    setUsersOffset(0);
+  }, [debouncedUserSearch, userLlmFilter, userPlanFilter, userActivityFilter, userSortBy, usersLimit]);
+
+  // Load ONLY lightweight summary + active section data (lazy loading)
+  const loadActiveSection = useCallback(async () => {
     if (!authed) return;
-    setRefreshing(true);
+    abortRef.current?.abort();
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    const { signal } = ctrl;
+
     try {
-      const traceQs = new URLSearchParams({ limit: '50' });
-      if (traceStatus) traceQs.set('status', traceStatus);
-      if (traceSearch) traceQs.set('q', traceSearch);
+      const summaryPromise = apiFetch<AdminSummary>('/api/admin/summary', { signal });
 
-      const logQs = new URLSearchParams({ limit: '150' });
-      if (logService) logQs.set('service', logService);
-      if (logLevel) logQs.set('level', logLevel);
-      if (logSearch) logQs.set('q', logSearch);
+      if (section === 'traces') {
+        setTracesLoading(true);
+        const filterQs = new URLSearchParams();
+        if (traceStatus) filterQs.set('status', traceStatus);
+        if (debouncedTraceSearch) filterQs.set('q', debouncedTraceSearch);
+        if (traceUserId) filterQs.set('user_id', traceUserId);
 
-      const [ov, tr, lg] = await Promise.all([
-        apiFetch<OverviewData>('/api/admin/overview'),
-        apiFetch<{ traces: LLMTrace[] }>(`/api/admin/traces?${traceQs.toString()}`),
-        apiFetch<{ logs: ServiceLogEntry[] }>(`/api/admin/logs?${logQs.toString()}`),
-      ]);
-      setOverview(ov);
-      setTraces(tr.traces);
-      setLogs(lg.logs);
+        const listQs = new URLSearchParams(filterQs);
+        listQs.set('limit', String(tracesLimit));
+        listQs.set('offset', String(tracesOffset));
+
+        const [sum, stats, tr] = await Promise.all([
+          summaryPromise,
+          apiFetch<TraceStats>(`/api/admin/traces/stats?${filterQs.toString()}`, { signal }),
+          apiFetch<PaginatedTracesResponse>(`/api/admin/traces?${listQs.toString()}`, {
+            signal,
+          }),
+        ]);
+        setSummary(sum);
+        setTraceStats(stats);
+        setTraces(tr.traces);
+        setTracesTotal(tr.total);
+      } else if (section === 'users') {
+        setUsersLoading(true);
+        const userQs = new URLSearchParams({
+          llm: userLlmFilter,
+          plan: userPlanFilter,
+          activity: userActivityFilter,
+          sort: userSortBy,
+          order: userSortBy === 'username' ? 'asc' : 'desc',
+          limit: String(usersLimit),
+          offset: String(usersOffset),
+        });
+        if (debouncedUserSearch) userQs.set('q', debouncedUserSearch);
+
+        const [sum, stats, us] = await Promise.all([
+          summaryPromise,
+          apiFetch<UserStats>('/api/admin/users/stats', { signal }),
+          apiFetch<PaginatedUsersResponse>(`/api/admin/users?${userQs.toString()}`, { signal }),
+        ]);
+        setSummary(sum);
+        setUserStats(stats);
+        setUsers(us.users);
+        setUsersTotal(us.total);
+      } else if (section === 'gifts') {
+        const sum = await summaryPromise;
+        setSummary(sum);
+      }
     } catch (e) {
+      if ((e as Error).name === 'AbortError') return;
       if (e instanceof Error && e.message === 'UNAUTHORIZED') {
         setAuthed(false);
       }
     } finally {
-      setRefreshing(false);
+      if (!signal.aborted) {
+        setTracesLoading(false);
+        setUsersLoading(false);
+      }
     }
-  }, [authed, traceStatus, traceSearch, logService, logLevel, logSearch]);
+  }, [
+    authed,
+    section,
+    tracesLimit,
+    tracesOffset,
+    traceStatus,
+    debouncedTraceSearch,
+    traceUserId,
+    usersLimit,
+    usersOffset,
+    debouncedUserSearch,
+    userLlmFilter,
+    userPlanFilter,
+    userActivityFilter,
+    userSortBy,
+  ]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    void loadActiveSection();
+    return () => abortRef.current?.abort();
+  }, [loadActiveSection]);
 
-  useEffect(() => {
-    if (!authed || !autoRefresh) return;
-    const id = window.setInterval(() => void loadData(), 5000);
-    return () => window.clearInterval(id);
-  }, [authed, autoRefresh, loadData]);
+  const handleToggleUserLLM = useCallback(
+    async (userId: string, enabled: boolean, reason: string) => {
+      const updated = await apiFetch<{
+        user_id: string;
+        llm_enabled: boolean;
+        llm_disabled_reason: string;
+        llm_updated_at: string;
+      }>(`/api/admin/users/${encodeURIComponent(userId)}/llm-access`, {
+        method: 'PATCH',
+        body: JSON.stringify({ llm_enabled: enabled, reason }),
+      });
+
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.id === userId
+            ? {
+                ...u,
+                llm_enabled: updated.llm_enabled,
+                llm_disabled_reason: updated.llm_disabled_reason,
+                llm_updated_at: updated.llm_updated_at,
+              }
+            : u,
+        ),
+      );
+      void loadActiveSection();
+    },
+    [loadActiveSection],
+  );
+
+  const handleOpenUserTraces = useCallback(
+    (user: AdminUserItem) => {
+      setTraceUserId(user.id);
+      setTraceUsername(user.username);
+      setTraceStatus('');
+      setTraceSearch('');
+      setTracesOffset(0);
+      selectSection('traces');
+    },
+    [selectSection],
+  );
 
   if (!authed) {
     return <LoginView onSuccess={() => setAuthed(true)} />;
   }
 
   return (
-    <div className="min-h-screen bg-[#090b0f] text-slate-100">
-      {/* Top Bar */}
-      <header className="sticky top-0 z-30 border-b border-[#1c2333] bg-[#090b0f]/90 backdrop-blur-md">
-        <div className="mx-auto max-w-6xl px-4 h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-8 w-8 items-center justify-center rounded-lg border border-emerald-500/35 bg-emerald-500/15 text-emerald-400">
-              <Cpu className="h-4 w-4" />
-            </div>
-            <div>
-              <span className="text-sm font-semibold tracking-tight text-slate-100">
-                CaloriCheck Observability
-              </span>
-              <span className="hidden sm:inline-block ml-2 rounded bg-[#141a26] px-1.5 py-0.5 font-mono text-[10px] text-emerald-400">
-                ADMIN
-              </span>
-            </div>
-          </div>
+    <div className="min-h-screen bg-[#090b0f] text-slate-100 flex">
+      <Sidebar
+        active={section}
+        onSelect={selectSection}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        badges={{
+          traces: summary?.traces_total,
+          users: summary?.total_users,
+          gifts: summary?.active_gift_codes,
+        }}
+      />
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setAutoRefresh((v) => !v)}
-              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                autoRefresh
-                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400'
-                  : 'border-[#232c3f] bg-[#10141c] text-slate-400'
-              }`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  autoRefresh ? 'bg-emerald-400 animate-pulse' : 'bg-slate-500'
-                }`}
-              />
-              Live 5s
-            </button>
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopBar
+          section={section}
+          onLogout={() => {
+            setToken(null);
+            setAuthed(false);
+          }}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+        />
 
-            <button
-              type="button"
-              onClick={() => void loadData()}
-              aria-label="Обновить"
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#232c3f] bg-[#10141c] px-2.5 py-1.5 text-xs text-slate-300 hover:border-emerald-500/40"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin text-emerald-400' : ''}`} />
-              <span className="hidden sm:inline">Обновить</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setToken(null);
-                setAuthed(false);
+        <main className="flex-1 p-4 lg:p-6 max-w-[1480px] w-full mx-auto">
+          {section === 'traces' && (
+            <TracesPage
+              traces={traces}
+              stats={traceStats}
+              total={tracesTotal}
+              limit={tracesLimit}
+              offset={tracesOffset}
+              loading={tracesLoading}
+              status={traceStatus}
+              search={traceSearch}
+              userIdFilter={traceUserId}
+              usernameFilter={traceUsername}
+              onStatusChange={setTraceStatus}
+              onSearchChange={setTraceSearch}
+              onClearUserFilter={() => {
+                setTraceUserId('');
+                setTraceUsername('');
               }}
-              aria-label="Выйти"
-              className="inline-flex items-center gap-1 rounded-md border border-[#232c3f] bg-[#10141c] px-2.5 py-1.5 text-xs text-slate-400 hover:text-red-400"
-            >
-              <LogOut className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        </div>
-      </header>
+              onPageChange={setTracesOffset}
+              onLimitChange={setTracesLimit}
+            />
+          )}
 
-      <main className="mx-auto max-w-6xl px-4 py-5 space-y-5">
-        {/* Tabs */}
-        <nav className="flex items-center gap-1.5 border-b border-[#1c2333] pb-3">
-          {(
-            [
-              { id: 'traces', label: 'LLM Трейсы', icon: Cpu, count: traces.length },
-              { id: 'logs', label: 'Логи сервисов', icon: ScrollText, count: logs.length },
-              { id: 'overview', label: 'Система', icon: Activity },
-            ] as const
-          ).map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`inline-flex items-center gap-2 rounded-md px-3.5 py-2 text-xs font-semibold transition-colors ${
-                  active
-                    ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/35'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-[#10141c] border border-transparent'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                {item.label}
-                {'count' in item && (
-                  <span className="rounded bg-[#090b0f] px-1.5 py-0.5 font-mono text-[10px] text-slate-400 tabular-nums">
-                    {item.count}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-        </nav>
+          {section === 'users' && (
+            <UsersPage
+              users={users}
+              stats={userStats}
+              total={usersTotal}
+              limit={usersLimit}
+              offset={usersOffset}
+              loading={usersLoading}
+              search={userSearch}
+              llmFilter={userLlmFilter}
+              planFilter={userPlanFilter}
+              activityFilter={userActivityFilter}
+              sortBy={userSortBy}
+              onSearchChange={setUserSearch}
+              onLlmFilterChange={setUserLlmFilter}
+              onPlanFilterChange={setUserPlanFilter}
+              onActivityFilterChange={setUserActivityFilter}
+              onSortByChange={setUserSortBy}
+              onPageChange={setUsersOffset}
+              onLimitChange={setUsersLimit}
+              onToggleLLM={handleToggleUserLLM}
+              onOpenUserTraces={handleOpenUserTraces}
+              onRefreshUsers={() => void loadActiveSection()}
+            />
+          )}
 
-        {/* Tab Content */}
-        {tab === 'traces' && (
-          <div className="space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center gap-3 rounded-xl border border-[#1d2536] bg-[#10141d] p-3.5">
-              <div className="relative flex-1">
-                <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={traceSearch}
-                  onChange={(e) => setTraceSearch(e.target.value)}
-                  placeholder="Поиск по тексту пользователя, логину или Job ID..."
-                  className="w-full rounded-lg border border-[#253047] bg-[#090b0f] pl-9 pr-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-emerald-500/60 focus:outline-none"
-                />
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5">
-                {(
-                  [
-                    { value: '', label: 'Все' },
-                    { value: 'done', label: 'Готово' },
-                    { value: 'processing', label: 'В работе' },
-                    { value: 'clarify', label: 'Уточнение' },
-                    { value: 'error', label: 'Ошибки' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.value || 'all'}
-                    type="button"
-                    onClick={() => setTraceStatus(opt.value)}
-                    className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors border ${
-                      traceStatus === opt.value
-                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                        : 'border-[#232d42] bg-[#0a0d14] text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {traces.length === 0 ? (
-              <div className="rounded-xl border border-[#1d2536] bg-[#10141d] p-12 text-center space-y-1.5">
-                <p className="text-sm font-semibold text-slate-200">Трейсов пока нет</p>
-                <p className="text-xs text-slate-400">
-                  Надиктуй что-нибудь в CaloriCheck — полный текст и каждый шаг LLM появятся здесь автоматически.
-                </p>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {traces.map((t) => (
-                  <TraceAccordionRow key={t.id} trace={t} />
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {tab === 'logs' && (
-          <LogsPanel
-            logs={logs}
-            serviceFilter={logService}
-            levelFilter={logLevel}
-            search={logSearch}
-            onServiceChange={setLogService}
-            onLevelChange={setLogLevel}
-            onSearchChange={setLogSearch}
-          />
-        )}
-
-        {tab === 'overview' && <OverviewPanel data={overview} />}
-      </main>
+          {section === 'gifts' && (
+            <GiftCodesPage onMutated={() => void loadActiveSection()} />
+          )}
+        </main>
+      </div>
     </div>
   );
 }

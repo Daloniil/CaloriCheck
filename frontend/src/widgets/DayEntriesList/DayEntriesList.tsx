@@ -187,23 +187,15 @@ export function DayEntriesList({
 
   if (meals.length === 0 && workouts.length === 0) {
     return (
-      <Card role="status" className="p-6 text-center space-y-3">
+      <Card role="status" className="p-6 text-center space-y-3 border-dashed">
         <div className="mx-auto inline-flex h-10 w-10 items-center justify-center rounded-full border border-primary/25 bg-primary/10 text-primary">
           <Mic className="h-4 w-4" />
         </div>
         <div className="space-y-1">
-          <p className="text-sm font-semibold text-foreground">За этот день пока нет записей</p>
-          <p className="text-xs text-muted-foreground">
-            Нажми на сферу внизу и продиктуй голосом, например:
+          <p className="text-sm font-semibold text-foreground">День пока пуст</p>
+          <p className="text-xs text-muted-foreground leading-relaxed max-w-[260px] mx-auto">
+            Нажми на микрофон внизу и расскажи, что съел или какую тренировку сделал
           </p>
-        </div>
-        <div className="flex flex-wrap justify-center gap-1.5 pt-1">
-          <span className="rounded-sm border border-border bg-secondary/70 px-2.5 py-1 text-[11px] text-secondary-foreground">
-            «200 г куриной грудки и гречка»
-          </span>
-          <span className="rounded-sm border border-border bg-secondary/70 px-2.5 py-1 text-[11px] text-secondary-foreground">
-            «Бегал 40 минут сегодня»
-          </span>
         </div>
       </Card>
     );
