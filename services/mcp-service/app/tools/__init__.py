@@ -25,7 +25,7 @@ def register_all_tools(mcp: FastMCP) -> None:
 
     @mcp.tool()
     async def search_food_nutrition(query: str, english_query: str = "") -> str:
-        """Search real nutrition per 100g in local cache, Open Food Facts, and USDA in parallel. Call at most once per product."""
+        """Search real nutrition per 100g in local cache, Open Food Facts, and USDA in parallel. Always pass `english_query` in English (e.g. query='крылышки KFC', english_query='KFC chicken wings') for accurate USDA lookup. Call at most once per product."""
         return await search_food_nutrition_impl(query=query, english_query=english_query)
 
     @mcp.tool()

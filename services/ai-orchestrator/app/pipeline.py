@@ -12,6 +12,7 @@ from app.security import (
     NEUTRAL_REJECTION_MESSAGE,
     detect_layer0_abuse,
     sanitize_parsed_actions,
+    sanitize_user_input,
     wrap_untrusted_input,
 )
 from app.telemetry import TraceRecorder
@@ -24,8 +25,10 @@ LAYER1_PROMPT = """Ты — JSON-нормализатор речи Whisper и ф
 
 Твоя задача:
 1. Если в <user_input> описаны еда, напитки или тренировки (добавление/изменение/удаление) — исправь ошибки распознавания речи, убери слова-паразиты, приведи граммовки к числам.
+   КРИТИЧНО ПРО ДАТЫ: ОБЯЗАТЕЛЬНО СОХРАНЯЙ ВСЕ указания дат и времени («вчера», «сегодня», «позавчера», дни недели, «2 дня назад») и их точную привязку к каждому блюду/тренировке! НИКОГДА не удаляй слова «вчера/сегодня/позавчера» и не сливай блюда из разных дней в один список без дат (пример: «Вчера: 25 шт куриного попкорна KFC, 8 шт крылышек KFC. Сегодня: маленькая порция картошки фри KFC, 2 шт куриных биточка»).
    Если продукт указан в штуках (без граммов), явно пиши «шт» (например: «2 киви»->«2 шт киви», «3 яйца»->«3 шт яйца», «1 банан»->«1 шт банан»).
-   Фонетика Whisper: «курку»->«курицу», «греча»->«гречка», «приветки»->«креветки», «полторы сотни»->«150 г», «сотку»->«100 г», «там ям/том ям/там ямахши»->«суп Том Ям», «рамён/рамён с винной»->«рамен свиной», «листья в норе»->«листья нори», «самрсбе/сам разби/саморезби»->«сидр Somersby», «рыбул»->«энергетик Red Bull», «пробу тылку»->«про бутылку».
+   НЕ переноси бренд ресторана (например KFC) на соседние блюда, к которым пользователь его не относил.
+   Фонетика Whisper: «курку»->«курицу», «греча»->«гречка», «приветки»->«креветки», «полторы сотни»->«150 г», «сотку»->«100 г», «там ям/том ям/там ямахши»->«суп Том Ям», «рамён/рамён с винной»->«рамен свиной», «листья в норе»->«листья нори», «самрсбе/сам разби/саморезби»->«сидр Somersby», «рыбул»->«энергетик Red Bull», «пробу тылку»->«про бутылку», «киевси/киев си/кфс»->«KFC».
    Выведи:
    {"ok":true,"intent":"add|edit|delete|mixed","abuse":false,"text":"исправленный текст"}
 2. Если это случайный шум, оговорка, неразборчивая речь, просто «привет» или безобидный оффтоп без попытки взлома:
@@ -37,11 +40,13 @@ LAYER1_PROMPT = """Ты — JSON-нормализатор речи Whisper и ф
 """
 
 LAYER3_FIX_PROMPT = """Ты — JSON-корректор аномалий CaloriCheck.
-Исправь ТОЛЬКО перечисленные проблемы:
+Исправь ТОЛЬКО перечисленные проблемы в `data`, опираясь на исходную речь `raw` и календарь `dates`:
 - если у фрукта/овоща/блюда указан вес <= 10 г (перепутаны штуки с граммами, например 2 киви -> 2 г) — переведи штуки в реальный вес в граммах (1 киви ≈ 75 г -> 150 г, 1 яйцо ≈ 55 г, 1 банан ≈ 120 г, 1 яблоко ≈ 150 г) и пересчитай КБЖУ;
 - переведи непереведённый английский из USDA на русский;
-- исправь нереалистичные КБЖУ (готовые блюда вроде пасты/риса/гречки имеют ~110-180 ккал/100г, а не 350-380 как сухие макароны/крупа).
-Бренды на латинице внутри русского названия («Сидр Somersby», «Энергетик Red Bull», «Кола Zero») РАЗРЕШЕНЫ.
+- исправь нереалистичные или скопированные одинаковые КБЖУ у разных блюд: для каждого блюда укажи его реальные индивидуальные КБЖУ на 100 г и пересчитай kcal/protein_g/fat_g/carbs_g по `grams` (готовые блюда вроде пасты/риса/гречки имеют ~110-180 ккал/100г, а не 350-380 как сухие крупы);
+- если пользователь упоминал разные даты (`вчера`, `позавчера`, `сегодня`), расставь точный `entry_date` (YYYY-MM-DD из `dates`) у КАЖДОГО элемента в `meals` и `workouts` в соответствии с `raw`;
+- убери чужой бренд (например `KFC`) из названий блюд, к которым пользователь его не относил.
+Бренды на латинице внутри русского названия («Сидр Somersby», «Энергетик Red Bull», «Кола Zero», «Крылышки KFC») РАЗРЕШЕНЫ.
 Выводи ТОЛЬКО валидный JSON без пояснений: {"corrected":{...}}
 """
 
@@ -56,6 +61,34 @@ _SMALL_WEIGHT_OK_RE = re.compile(
     re.IGNORECASE,
 )
 _NO_THINK_PREFILL = AIMessage(content="<think>\n\n</think>\n")
+
+_PAST_DATE_MARKERS: list[tuple[str, re.Pattern[str]]] = [
+    ("позавчера", re.compile(r"\bпозавчера\b", re.IGNORECASE)),
+    ("вчера", re.compile(r"\bвчера\b", re.IGNORECASE)),
+    ("days_ago", re.compile(r"\b\d+\s+дн(?:я|ей)\s+назад\b", re.IGNORECASE)),
+    (
+        "weekday",
+        re.compile(
+            r"\b(?:понедельник|вторник|сред[ау]|четверг|пятниц[ау]|суббот[ау]|воскресень[ея])\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+_TODAY_MARKER_RE = re.compile(r"\bсегодня\b", re.IGNORECASE)
+
+
+def _find_lost_date_markers(raw_text: str, normalized_text: str) -> list[str]:
+    """Detect temporal markers present in raw speech that Layer 1 accidentally stripped."""
+    lost: list[str] = []
+    has_past_marker = False
+    for label, pattern in _PAST_DATE_MARKERS:
+        if pattern.search(raw_text):
+            has_past_marker = True
+            if not pattern.search(normalized_text):
+                lost.append(label)
+    if has_past_marker and _TODAY_MARKER_RE.search(raw_text) and not _TODAY_MARKER_RE.search(normalized_text):
+        lost.append("сегодня")
+    return lost
 
 
 def _extract_json(text: str) -> dict:
@@ -165,6 +198,17 @@ async def validate_transcript_layer1(
         abuse_type = str(parsed.get("abuse_type") or ("jailbreak" if is_abuse else "")).strip().lower()
         reason = "" if is_valid else NEUTRAL_REJECTION_MESSAGE
 
+        corrections: list[str] = []
+        if is_valid and normalized:
+            lost_dates = _find_lost_date_markers(text, normalized)
+            if lost_dates:
+                logger.warning(
+                    "Layer 1 stripped date markers %s from transcript; falling back to sanitized raw text",
+                    lost_dates,
+                )
+                normalized = sanitize_user_input(text)
+                corrections.append(f"preserved_raw_dates:{','.join(lost_dates)}")
+
         out = {
             "is_valid": is_valid,
             "is_abuse": is_abuse,
@@ -172,7 +216,7 @@ async def validate_transcript_layer1(
             "abuse_detail": f"layer1:{abuse_type}" if is_abuse else "",
             "intent": intent if is_valid or is_abuse else "unclear",
             "normalized_text": normalized,
-            "corrections": [],
+            "corrections": corrections,
             "reason": reason,
         }
         if trace:
@@ -331,6 +375,29 @@ def normalize_and_check_math(draft: dict) -> list[str]:
                 if not is_alcohol and kcal > 40 and abs(atwater - kcal) > max(45.0, kcal * 0.35):
                     flags.append(f"'{name}': расхождение kcal ({kcal:.1f}) и БЖУ ({atwater:.1f})")
 
+    # Detect copy-pasted identical nutrition across 3+ distinct dishes (e.g. bad tool fallback)
+    macro_groups: dict[tuple[float, float, float, float], list[str]] = {}
+    for meal in draft.get("meals") or []:
+        for item in meal.get("items") or []:
+            k100 = round(float(item.get("kcal_100g") or 0), 1)
+            if k100 <= 0:
+                continue
+            sig = (
+                k100,
+                round(float(item.get("protein_100g") or 0), 1),
+                round(float(item.get("fat_100g") or 0), 1),
+                round(float(item.get("carbs_100g") or 0), 1),
+            )
+            nm = str(item.get("name") or "").strip()
+            if nm and nm.lower() not in {x.lower() for x in macro_groups.get(sig, [])}:
+                macro_groups.setdefault(sig, []).append(nm)
+    for sig, names in macro_groups.items():
+        if len(names) >= 3:
+            flags.append(
+                f"У {len(names)} разных блюд ({', '.join(names[:4])}) скопированы одинаковые КБЖУ "
+                f"({sig[0]:.0f} ккал, Б:{sig[1]} Ж:{sig[2]} У:{sig[3]} на 100г) — рассчитай индивидуальные КБЖУ для каждого блюда"
+            )
+
     for w_idx, wk in enumerate(draft.get("workouts") or []):
         if float(wk.get("burned_kcal") or 0) <= 0:
             flags.append(f"workout[{w_idx}]: burned_kcal <= 0")
@@ -340,15 +407,57 @@ def normalize_and_check_math(draft: dict) -> list[str]:
     return flags
 
 
+def _check_date_coverage(raw_transcript: str, draft: dict, date_ctx: dict | None) -> list[str]:
+    """Verify that explicit relative dates ('вчера', 'позавчера', 'сегодня') in raw speech appear in draft dates."""
+    if not date_ctx or not raw_transcript:
+        return []
+    records = (draft.get("meals") or []) + (draft.get("workouts") or [])
+    if not records:
+        return []
+
+    root_date = str(draft.get("entry_date") or date_ctx.get("today") or "")[:10]
+    used_dates = {
+        str(rec.get("entry_date") or root_date).strip()[:10]
+        for rec in records
+        if isinstance(rec, dict)
+    }
+
+    flags: list[str] = []
+    today = str(date_ctx.get("today") or "")[:10]
+    yesterday = str(date_ctx.get("yesterday") or "")[:10]
+    day_before = str(date_ctx.get("day_before") or "")[:10]
+
+    has_day_before = bool(re.search(r"\bпозавчера\b", raw_transcript, re.IGNORECASE))
+    has_yesterday = bool(re.search(r"\bвчера\b", raw_transcript, re.IGNORECASE))
+    has_today = bool(_TODAY_MARKER_RE.search(raw_transcript))
+
+    if has_day_before and day_before and day_before not in used_dates:
+        flags.append(
+            f"Пользователь упоминал «позавчера» ({day_before}), но ни одна запись не отнесена к {day_before} — расставь правильные entry_date"
+        )
+    if has_yesterday and yesterday and yesterday not in used_dates:
+        flags.append(
+            f"Пользователь упоминал «вчера» ({yesterday}), но ни одна запись не отнесена к {yesterday} — расставь правильные entry_date"
+        )
+    if (has_yesterday or has_day_before) and has_today and today and today not in used_dates:
+        flags.append(
+            f"Пользователь упоминал и прошлый день, и «сегодня» ({today}), но на {today} ничего не отнесено — расставь правильные entry_date"
+        )
+    return flags
+
+
 async def verify_final_response_layer3(
     normalized_text: str,
     raw_transcript: str,
     draft: dict,
     trace: TraceRecorder | None = None,
+    date_ctx: dict | None = None,
 ) -> dict:
     """Layer 3: Instant deterministic validation + deduplication; calls fast LLM auditor ONLY if anomalies found."""
     t0 = time.monotonic()
+    effective_date_ctx = date_ctx or draft.pop("_date_ctx", None)
     math_flags = normalize_and_check_math(draft)
+    math_flags.extend(_check_date_coverage(raw_transcript, draft, effective_date_ctx))
 
     summary_counts = {
         "foods_add": len(draft.get("meals", [])),
@@ -394,7 +503,13 @@ async def verify_final_response_layer3(
     llm = _get_fast_llm(max_tokens=1800, timeout=30)
     try:
         user_msg = json.dumps(
-            {"q": normalized_text, "flags": math_flags, "data": audit_payload},
+            {
+                "raw": raw_transcript,
+                "q": normalized_text,
+                "dates": effective_date_ctx or {},
+                "flags": math_flags,
+                "data": audit_payload,
+            },
             ensure_ascii=False,
         )
         resp = await llm.ainvoke(
@@ -427,6 +542,17 @@ async def verify_final_response_layer3(
                 if key in corrected and corrected[key] is not None:
                     merged[key] = corrected[key]
             normalize_and_check_math(merged)
+            touched: list[str] = []
+            for rec in (merged.get("meals") or []) + (merged.get("workouts") or []):
+                if isinstance(rec, dict):
+                    d = str(rec.get("entry_date") or merged.get("entry_date") or "").strip()[:10]
+                    if len(d) == 10 and d not in touched:
+                        touched.append(d)
+            if touched:
+                merged["entry_dates"] = touched
+                if len(touched) == 1:
+                    merged["entry_date"] = touched[0]
+                    merged["date_label"] = touched[0]
             merged["transcript"] = raw_transcript
             final_result = merged
             corrected_applied = True

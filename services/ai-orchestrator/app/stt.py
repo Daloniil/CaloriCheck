@@ -44,6 +44,11 @@ def transcribe_audio_bytes(audio_bytes: bytes, suffix: str = ".webm") -> str:
         audio_np = _decode_with_ffmpeg(tmp.name)
         if audio_np.size == 0:
             return ""
-        segments, _ = model.transcribe(audio_np, beam_size=3, vad_filter=True)
+        segments, _ = model.transcribe(
+            audio_np,
+            beam_size=3,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
         text = " ".join(seg.text.strip() for seg in segments).strip()
         return text

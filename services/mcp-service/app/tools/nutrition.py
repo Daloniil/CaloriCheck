@@ -1,9 +1,69 @@
 import asyncio
 import json
+import re
 from typing import Any
 
 from app.clients.http import http_client
 from app.config import DIARY_SERVICE_URL, OFF_USER_AGENT, USDA_API_KEY
+
+_CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
+_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё]{3,}")
+_BRAND_TOKENS = {
+    "kfc",
+    "mcdonald",
+    "mcdonalds",
+    "subway",
+    "starbucks",
+    "wendys",
+    "dominos",
+    "popeyes",
+    "burger",
+    "king",
+    "heinz",
+    "somersby",
+}
+_STOPWORDS = {
+    "with",
+    "and",
+    "the",
+    "for",
+    "from",
+    "small",
+    "large",
+    "medium",
+    "regular",
+    "portion",
+    "serving",
+    "piece",
+    "pieces",
+    "cup",
+    "glass",
+    "slice",
+    "slices",
+    "boiled",
+    "cooked",
+    "steamed",
+    "fresh",
+    "homemade",
+    "mini",
+    "big",
+    "маленькая",
+    "маленькую",
+    "большая",
+    "большую",
+    "средняя",
+    "среднюю",
+    "порция",
+    "порцию",
+    "вареный",
+    "варёный",
+    "вареная",
+    "варёная",
+    "жареный",
+    "жареная",
+    "домашние",
+    "домашний",
+}
 
 
 def _safe_float(val: Any) -> float:
@@ -11,6 +71,27 @@ def _safe_float(val: Any) -> float:
         return round(float(val), 2)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _token_matches(tok: str, haystack: str) -> bool:
+    stem = tok[:4] if len(tok) >= 5 else tok
+    return stem in haystack
+
+
+def _is_relevant_match(query: str, name: str, brand: str = "") -> bool:
+    """Reject irrelevant results that match only a chain brand (e.g. 'KFC, biscuit' for 'KFC fries')."""
+    haystack = f"{name} {brand}".lower()
+    tokens = [t.lower() for t in _TOKEN_RE.findall(query) if t.lower() not in _STOPWORDS]
+    if not tokens:
+        return True
+
+    dish_tokens = [t for t in tokens if t not in _BRAND_TOKENS]
+    if dish_tokens:
+        matched_dish = sum(1 for t in dish_tokens if _token_matches(t, haystack))
+        required = len(dish_tokens) if len(dish_tokens) <= 2 else max(2, len(dish_tokens) - 1)
+        return matched_dish >= required
+
+    return any(_token_matches(t, haystack) for t in tokens)
 
 
 async def _search_local_cache(query: str) -> list[dict]:
@@ -31,6 +112,7 @@ async def _search_local_cache(query: str) -> list[dict]:
                 }
                 for it in items
                 if _safe_float(it.get("kcal_per_100g")) > 0
+                and _is_relevant_match(query, it.get("name", ""), it.get("brand", ""))
             ]
     except Exception:
         pass
@@ -73,7 +155,6 @@ async def _search_open_food_facts(query: str) -> list[tuple[dict, dict]]:
         )
         if r.status_code != 200:
             return results
-        tokens = [t.lower() for t in query.split() if len(t) >= 3]
         for p in r.json().get("products", []):
             nutr = p.get("nutriments") or {}
             kcal = _safe_float(nutr.get("energy-kcal_100g") or nutr.get("energy-kcal"))
@@ -83,8 +164,7 @@ async def _search_open_food_facts(query: str) -> list[tuple[dict, dict]]:
             brand = (p.get("brands") or "").strip()
             if not name:
                 continue
-            haystack = f"{name} {brand}".lower()
-            if tokens and not any(tok[:4] in haystack for tok in tokens):
+            if not _is_relevant_match(query, name, brand):
                 continue
             item = {
                 "source": "openfoodfacts",
@@ -104,15 +184,22 @@ async def _search_open_food_facts(query: str) -> list[tuple[dict, dict]]:
 
 async def _search_usda(query: str) -> list[tuple[dict, dict]]:
     results: list[tuple[dict, dict]] = []
+    # USDA is English-only; querying Cyrillic+ASCII (e.g. "пельмени KFC") drops Cyrillic and returns random brand hits.
+    if not query or _CYRILLIC_RE.search(query):
+        return results
     try:
         r = await http_client.get(
             "https://api.nal.usda.gov/fdc/v1/foods/search",
-            params={"query": query, "api_key": USDA_API_KEY, "pageSize": 5},
+            params={"query": query, "api_key": USDA_API_KEY, "pageSize": 8},
             timeout=3.0,
         )
         if r.status_code != 200:
             return results
         for f in r.json().get("foods", []):
+            desc = (f.get("description") or "").strip()
+            brand = (f.get("brandOwner") or f.get("brandName") or "").strip()
+            if not desc or not _is_relevant_match(query, desc, brand):
+                continue
             kcal = 0.0
             kj = 0.0
             protein = 0.0
